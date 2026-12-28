@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:poyga/core/arena.dart';
 import 'package:poyga/core/track.dart';
 import 'package:poyga/main.dart';
 import 'package:poyga/net/game_client.dart';
@@ -55,16 +56,25 @@ void main() {
 
       await show(Stage.lobby);
       expect(find.text('Poygani boshlash'), findsOneWidget);
-      if (name != 'tor oyna') {
-        expect(find.text('Poygani boshlash').hitTestable(), findsOneWidget);
+      expect(find.text('Poygani boshlash').hitTestable(), findsOneWidget);
+
+      for (final k in ['Karvon', 'Lochin', 'Arxar', "Qo'rg'on"]) {
+        expect(find.text(k), findsOneWidget);
       }
 
       for (final track in Track.all) {
         client.session = RaceSession(
-            track: track, laps: 3, me: players[0], grid: players, startInMs: 0);
+            track: track, laps: 3, me: players[0], grid: players, startInMs: 0)
+          ..pickups = [for (final _ in Arena.spotsOf(track)) Power.gumbaz]
+          ..slots = [Power.burgut, Power.usta]
+          ..hazards = [
+            for (final p in [Power.burgut, Power.boron, Power.arqon])
+              Hazard(p.index, p, 2, 0, s: 100, target: 1),
+          ];
         await show(Stage.race);
         expect(find.textContaining('Aylana 1/3'), findsOneWidget);
         expect(find.byTooltip('Chiqish'), findsOneWidget);
+        expect(find.textContaining('Burgut'), findsOneWidget);
       }
 
       client.results = const [

@@ -2,7 +2,7 @@
 
 Flutter'da yozilgan multiplayer poyga: Android, iOS, macOS, Windows, Linux.
 Bitta xonada 8 tagacha mashina (o'yinchilar va botlar). Poyga 3D ko'rinishda
-(`flutter_scene`), tepadan 2D ko'rinishga bitta tugma bilan o'tiladi.
+(`flutter_scene`).
 
 ## Ishga tushirish
 
@@ -47,16 +47,48 @@ TLS proksi ortida `wss://server.uz`).
 | Burilish | A D / ← → | chapdagi rul |
 | Drift | Probel | sariq tugma |
 | Nitro | Shift | feruza tugma |
-| 3D / tepadan ko'rinish | C | xarita tugmasi |
 | Chiqish | Esc | ✕ |
+| Kuch ishlatish | Q va E | yulduzli tugmalar |
 
 Drift nitroni tezroq to'ldiradi.
+
+**Qamchiq dovoni** (3,4 km) trassasida sariq o'qli tramplinlar, tunnel, o'rtasi
+siniq ko'prik va devorsiz chekkalar (qizil ustunchalar) bor. Jardan o'tish uchun
+taxminan 160 km/soat kerak. Jarga tushgan mashina 2 soniyadan keyin yo'lga
+qaytadi.
+
+## Mashinalar
+
+Lobbyda tanlanadi, poyga paytida almashmaydi.
+
+| | Kuchli tomoni | Zaif tomoni |
+|---|---|---|
+| **Karvon** | muvozanatli | alohida ustunligi yo'q |
+| **Lochin** | tezlanish, burilish | yengil, chekkada sekin |
+| **Arxar** | yo'l chekkasi, sakrash | asfaltda tezligi pastroq |
+| **Qo'rg'on** | eng katta tezlik, og'irlik | sekin tezlanadi |
+
+Ko'rsatkichlar `lib/core/car.dart` dagi `CarKind` da.
+
+## Kuchlar
+
+Yo'ldagi koshin yulduzlaridan yig'iladi, bir vaqtda ikkitasi saqlanadi. Host
+lobbyda o'chirib qo'yishi mumkin.
+
+- **Burgut** — oldindagi eng yaqin raqibni quvadi; drift uni adashtiradi
+- **Gumbaz** — 3 soniya himoya; zarbadan sal oldin ochilsa, burgutni qaytaradi
+- **Shamol** — tezlik beradi va sakrashni uzaytiradi
+- **Qum bo'roni** — orqadagilarga yo'lni to'sadi va sirpantiradi
+- **Arqon** — yaqin raqibni sekinlatadi, sizni oldinga tortadi
+- **Usta** — mashinani tuzatadi, bir lahza sekinlatadi
+
+Qoidalar `lib/core/arena.dart` da, ularni server hisoblaydi.
 
 ## Tuzilishi
 
 - `lib/core` — trassalar, fizika, botlar (sof Dart)
 - `lib/net` — server, mijoz, Wi-Fi qidiruvi
-- `lib/ui` — ekranlar va 2D chizish
+- `lib/ui` — ekranlar va belgilar
 - `lib/ui/scene3d` — 3D dunyo, mashinalar va kamera (modellar kod bilan quriladi)
 - `bin/server.dart` — alohida server
 
@@ -65,12 +97,19 @@ natijalar va botlarni boshqaradi va juda katta sakrashlarni rad etadi. Bu to'liq
 firibgarlikdan himoya emas: ommaviy musobaqa uchun fizikani serverga ko'chirish
 kerak bo'ladi.
 
-## 3D haqida
+## Grafika
 
-3D `flutter_scene` 0.25 orqali barcha platformalarda yoqilgan va Flutter 3.50+
-talab qiladi. iPhone va Mac'da to'liq yorug'lik va soyalar, Android, Windows va
-Linux'da esa yengilroq rejim ishlaydi (yorug'lik oldindan hisoblanadi).
+Poyga ichidagi sozlama tugmasi orqali tanlanadi va saqlanadi:
 
-3D birinchi soniyalarda qotib qolsa, keyingi ochilishda o'yin o'zi 2D'ga o'tadi
-(tugma orqali qayta sinash mumkin). 3D umuman ishlamaydigan qurilmada o'yin 2D
-ko'rinishda davom etadi.
+| Daraja | Nima bor | Standart |
+|---|---|---|
+| Yengil | oldindan hisoblangan yorug'lik, effektlarsiz | |
+| O'rta | haqiqiy soya, teksturalar, tutun, bloom | Android |
+| Yuqori | + atrof soyasi, ko'cha va tunnel chiroqlari, quyuq o'simliklar | iPhone, Windows, Linux |
+| Maksimal | + akslanish, quyosh nurlari, linza shu'lasi, 1024 px teksturalar | Mac |
+
+Teksturalar ham, modellar ham kod bilan yaratiladi (`textures.dart`,
+`world_mesh.dart`). Kadr tezligi tushsa, dvigatel piksellar sonini o'zi
+kamaytiradi. Android, Windows va Linux'da 3D qotib qolgan bo'lsa, keyingi
+ochilishda daraja bir pog'ona pasayadi. 3D umuman ishlamaydigan qurilmada
+o'yin ishlamaydi.

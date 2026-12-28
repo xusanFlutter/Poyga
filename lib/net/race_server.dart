@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import '../core/arena.dart';
 import '../core/car.dart';
 import '../core/track.dart';
 
@@ -16,6 +17,9 @@ class RaceServer {
   RaceServer._(this._http);
 
   static const defaultPort = 4040;
+  /// Xabarlar tuzilishi yoki fizika o'zgarsa oshiriladi: har xil versiyali
+  /// o'yinchilar bir xonaga tushmaydi.
+  static const protocol = 5;
   static const maxPlayers = 8;
   static const maxRooms = 200;
   static const colorCount = 8;
@@ -134,6 +138,9 @@ class _Connection {
     final me = racer, r = room;
     if (type == 'create' || type == 'join') {
       if (me != null) return;
+      if (m['v'] != RaceServer.protocol) {
+        return send({'t': 'error', 'code': 'version'});
+      }
       final name = _cleanName(m['name'] as String);
       final color = m['color'] as int;
       final Room? target;
@@ -149,15 +156,19 @@ class _Connection {
         if (!target.canJoin) return send({'t': 'error', 'code': 'full'});
       }
       room = target;
-      racer = target.add(name, color, send);
+      racer = target.add(name, color, CarKind.byName(m['k']), send);
       return;
     }
     if (me == null || r == null) return;
     switch (type) {
       case 'state':
         r.onState(me, m);
+      case 'car':
+        r.setCar(me, CarKind.byName(m['k']));
       case 'config' when r.host == me:
         r.configure(m);
+      case 'use':
+        r.usePower(me, m['i'] as int);
       case 'start' when r.host == me:
         r.start();
       case 'lobby' when r.host == me:
@@ -174,17 +185,21 @@ class _Connection {
 
 enum RoomPhase { lobby, countdown, racing, results }
 
-class Racer {
-  Racer(this.id, this.name, this.color, {this.send, this.bot});
+class Racer extends Fighter {
+  Racer(int id, this.name, this.color, CarKind kind, {this.send, this.bot})
+      : super(id, Car(kind), simulated: bot != null);
 
-  final int id;
   final String name;
   int color;
   final void Function(Map<String, dynamic>)? send;
   final BotDriver? bot;
 
-  final Car car = Car();
   int lastStateMs = 0;
+
+  /// Yo'ldagi (jarga tushmagan) oxirgi tasdiqlangan holat: ruxsat etilgan
+  /// siljish shundan o'lchanadi.
+  int moveMs = 0;
+  double fromX = 0, fromY = 0;
   int? finishMs;
   int lapStartMs = 0;
   int lapsDone = 0;
@@ -194,7 +209,10 @@ class Racer {
 
   void reset(Track track, int slot) {
     car.placeOnGrid(track, slot);
-    lastStateMs = 0;
+    lastStateMs = moveMs = 0;
+    fromX = car.x;
+    fromY = car.y;
+    resetFight();
     finishMs = bestLapMs = null;
     lapStartMs = lapsDone = 0;
   }
@@ -205,7 +223,10 @@ class Room {
 
   static const countdownMs = 4000;
   static const finishTimeoutMs = 45000;
-  static const raceLimitMs = 10 * 60 * 1000;
+
+  /// Eng uzoq poyga: uzun trassada aylanalar soniga qarab cho'ziladi.
+  int get raceLimitMs =>
+      math.max(10 * 60 * 1000, (laps * track.length / 250 * 1000).round());
 
   final String code;
   final void Function() _onEmpty;
@@ -214,6 +235,10 @@ class Room {
   Track track = Track.all.first;
   int laps = 3;
   int botCount = 3;
+
+  /// Kuchlar yoqilganmi: host o'chirib, toza poyga o'tkazishi mumkin.
+  bool powers = true;
+  Arena? _arena;
 
   final List<Racer> humans = [];
   final List<Racer> _bots = [];
@@ -232,18 +257,30 @@ class Room {
   /// Start chirog'idan beri o'tgan vaqt (manfiy — hali start berilmagan).
   int get _raceMs => _clock.elapsedMilliseconds - countdownMs;
 
-  Racer add(
-      String name, int color, void Function(Map<String, dynamic>) send) {
-    final racer = Racer(_nextId++, name, _freeColor(color), send: send);
+  Racer add(String name, int color, CarKind kind,
+      void Function(Map<String, dynamic>) send) {
+    final racer = Racer(_nextId++, name, _freeColor(color), kind, send: send);
     humans.add(racer);
     _syncBots();
     _sendRoom();
     return racer;
   }
 
+  /// Mashina faqat lobbyda almashtiriladi.
+  void setCar(Racer r, CarKind kind) {
+    if (phase != RoomPhase.lobby) return;
+    r.car.kind = kind;
+    _sendRoom();
+  }
+
+  void usePower(Racer r, int slot) {
+    if (phase == RoomPhase.racing) _arena?.use(r, slot, _raceMs);
+  }
+
   void remove(Racer r) {
     humans.remove(r);
     _grid.remove(r);
+    _arena?.fighters.remove(r);
     if (humans.isEmpty) {
       dispose();
       _onEmpty();
@@ -280,6 +317,7 @@ class Room {
     while (_bots.length < want) {
       final i = _bots.length;
       _bots.add(Racer(_nextId++, _botNames[i], 0,
+          CarKind.values[(i + 1) % CarKind.values.length],
           bot: BotDriver(
             skill: 0.74 + 0.03 * i + _random.nextDouble() * 0.02,
             lane: const [0.0, -30.0, 30.0, -15.0, 15.0, -40.0, 40.0][i],
@@ -303,6 +341,7 @@ class Room {
     if (m['bots'] case final int n) {
       botCount = n.clamp(0, RaceServer.maxPlayers - 1);
     }
+    if (m['powers'] case final bool on) powers = on;
     _syncBots();
     _sendRoom();
   }
@@ -314,6 +353,15 @@ class Room {
     for (var i = 0; i < _grid.length; i++) {
       _grid[i].reset(track, i);
     }
+    _arena = powers
+        ? Arena(track, [..._grid], (e) => _broadcast({
+              't': 'fx',
+              'k': e.type,
+              'id': e.id,
+              'by': ?e.by,
+              's': e.seconds,
+            }))
+        : null;
     phase = RoomPhase.countdown;
     _simMs = 0;
     _endAtMs = null;
@@ -351,27 +399,45 @@ class Room {
 
     // Fizik jihatdan mumkin bo'lgan masofadan uzoqqa sakrash qabul qilinmaydi.
     // Zaxira vaqt bilan o'sadi, lekin ko'pi bilan bir soniyalik yo'lgacha.
-    final idle = math.min(now - r.lastStateMs, 1000) / 1000;
+    final idle = math.min(now - r.moveMs, 1000) / 1000;
     final budget = 60 + idle * Car.nitroSpeed * 1.15;
-    final dx = x - car.x, dy = y - car.y;
+    final dx = x - r.fromX, dy = y - r.fromY;
     if (dx * dx + dy * dy > budget * budget) return;
     final pos = track.locate(x, y, car.progress, window: budget + 60);
-    if (pos.lateral.abs() > Track.wallHalf + 20) return;
+    final fallen = m['f'] == true;
+    if (!fallen &&
+        pos.lateral.abs() > track.halfAt(pos.s) + Track.shoulder + 20) {
+      return;
+    }
 
     final vx = num_('vx'), vy = num_('vy');
     const vmax = Car.nitroSpeed * 1.2;
     if (vx * vx + vy * vy > vmax * vmax) return;
+    final z = num_('z'), vz = num_('vz');
+    if (z.abs() > 5000 || vz.abs() > 5000) return;
     car
       ..x = x
       ..y = y
       ..angle = wrapAngle(num_('a'))
       ..vx = vx
       ..vy = vy
+      ..z = z
+      ..vz = vz
+      ..airborne = m['j'] == true
       ..nitroOn = m['n'] == true
-      ..sliding = m['d'] == true
+      ..sliding = m['d'] == true;
+    r
+      ..fallen = fallen
+      ..lastStateMs = now;
+    // Jarga tushayotganda masofa hisoblanmaydi.
+    if (fallen) return;
+    r
+      ..moveMs = now
+      ..fromX = x
+      ..fromY = y;
+    car
       ..lateral = pos.lateral
       ..progress += wrapDistance(pos.s - car.progress, track.length);
-    r.lastStateMs = now;
     _checkLap(r, now);
   }
 
@@ -382,7 +448,10 @@ class Room {
       final lap = now - r.lapStartMs;
       r.lapStartMs = now;
       if (r.bestLapMs == null || lap < r.bestLapMs!) r.bestLapMs = lap;
-      if (r.lapsDone >= laps) r.finishMs = now;
+      if (r.lapsDone >= laps) {
+        r.finishMs = now;
+        r.done = true;
+      }
     }
   }
 
@@ -403,10 +472,14 @@ class Room {
             track, b.bot!.drive(b.car, track, maxSpeed: cruise), step / 1000);
         for (final o in _grid) {
           if (identical(o, b)) continue;
-          b.car.collide(o.car.x, o.car.y, o.car.vx, o.car.vy);
+          if (o.car.fallen || o.fallen) continue;
+          b.car.collide(
+              o.car.x, o.car.y, o.car.vx, o.car.vy, o.car.z,
+              o.car.kind.mass);
         }
         _checkLap(b, _simMs);
       }
+      _arena?.tick(_simMs, step / 1000);
     }
 
     _broadcast({
@@ -421,12 +494,29 @@ class Room {
             (r.car.angle * 1000).round(),
             _r1(r.car.vx),
             _r1(r.car.vy),
-            (r.car.nitroOn ? 1 : 0) | (r.car.sliding ? 2 : 0),
+            (r.car.nitroOn ? 1 : 0) |
+                (r.car.sliding ? 2 : 0) |
+                (r.car.airborne ? 4 : 0) |
+                (r.fallen || r.car.fallen ? 8 : 0) |
+                (now < r.shieldUntil ? 16 : 0) |
+                (now < r.windUntil ? 32 : 0) |
+                (now < r.stunUntil ? 64 : 0),
             _r1(r.car.progress),
             r.finishMs ?? -1,
             r.isBot ? now - _simMs : now - r.lastStateMs,
+            _r1(r.car.z),
+            _r1(r.car.vz),
+            r.health.round(),
+            [for (final p in r.slots) p.index],
           ],
       ],
+      if (_arena case final a?) ...{
+        'p': [for (final k in a.kinds) k?.index ?? -1],
+        'h': [
+          for (final h in a.hazards)
+            [h.id, h.power.index, h.owner, h.target ?? -1, _r1(h.s), _r1(h.lateral)],
+        ],
+      },
     });
 
     final finished = _grid.any((r) => r.finishMs != null);
@@ -452,6 +542,7 @@ class Room {
             'id': r.id,
             'name': r.name,
             'color': r.color,
+            'k': r.car.kind.name,
             'bot': r.isBot,
             'ms': r.finishMs,
             'best': r.bestLapMs,
@@ -481,11 +572,18 @@ class Room {
         'track': track.id,
         'laps': laps,
         'bots': botCount,
+        'powers': powers,
         'players': [
           for (final r in phase == RoomPhase.lobby
               ? [...humans, ..._bots]
               : _grid)
-            {'id': r.id, 'name': r.name, 'color': r.color, 'bot': r.isBot},
+            {
+              'id': r.id,
+              'name': r.name,
+              'color': r.color,
+              'k': r.car.kind.name,
+              'bot': r.isBot,
+            },
         ],
       });
     }

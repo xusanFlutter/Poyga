@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'net/game_client.dart';
 import 'ui/menu_screens.dart';
 import 'ui/race_screen.dart';
+import 'ui/scene3d/gfx.dart';
 import 'ui/scene3d/race_view_3d.dart';
 import 'ui/theme.dart';
 
@@ -19,6 +20,7 @@ Future<void> main() async {
   ]));
   unawaited(RaceView3D.warmUp());
   final prefs = await SharedPreferences.getInstance();
+  Gfx.load(prefs);
   runApp(PoygaApp(client: GameClient(), profile: Profile(prefs)));
 }
 
@@ -94,7 +96,7 @@ class _RootState extends State<_Root> {
             ]),
           ),
         ),
-      Stage.lobby => LobbyScreen(client: c),
+      Stage.lobby => LobbyScreen(client: c, profile: widget.profile),
       Stage.race when session != null =>
         RaceScreen(key: ObjectKey(session), client: c, session: session),
       Stage.race => const SizedBox.shrink(),

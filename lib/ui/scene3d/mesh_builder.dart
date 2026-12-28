@@ -6,6 +6,21 @@ import 'package:vector_math/vector_math.dart' show Vector3;
 
 Vector3 v3(double x, double y, double z) => Vector3(x, y, z);
 
+/// Sirt turi: har biriga alohida tekstura va material beriladi.
+enum Finish {
+  plain(4),
+  asphalt(5),
+  grass(4.5),
+  rock(11),
+  water(16),
+  foliage(2.4);
+
+  const Finish(this.tile);
+
+  /// Bitta tekstura necha metrni qoplaydi.
+  final double tile;
+}
+
 /// Tekis qirrali (low-poly) mesh yig'uvchi. GPU'ga bog'liq emas, shuning uchun
 /// testlarda ham ishlaydi.
 class MeshBuilder {
@@ -14,6 +29,10 @@ class MeshBuilder {
   final _colors = <double>[];
   final _indices = <int>[];
 
+  /// Keyingi uchburchaklarning sirti.
+  Finish finish = Finish.plain;
+  final _finishes = <Finish>[];
+
   int get vertexCount => _positions.length ~/ 3;
   bool get isEmpty => _positions.isEmpty;
 
@@ -21,6 +40,37 @@ class MeshBuilder {
   Float32List get normals => Float32List.fromList(_normals);
   Float32List get colors => Float32List.fromList(_colors);
   List<int> get indices => _indices;
+
+  /// Teksturalar sirtga eng mos tekislikdan tushiriladi (metr hisobida),
+  /// tangens esa bo'rtma xaritasi uchun.
+  (Float32List, Float32List) get uvAndTangents {
+    final uv = Float32List(vertexCount * 2), tan = Float32List(vertexCount * 4);
+    final k = 1 / finish.tile;
+    for (var i = 0; i < vertexCount; i++) {
+      final x = _positions[i * 3], y = _positions[i * 3 + 1];
+      final z = _positions[i * 3 + 2];
+      final nx = _normals[i * 3], ny = _normals[i * 3 + 1];
+      final nz = _normals[i * 3 + 2];
+      final ax = nx.abs(), ay = ny.abs(), az = nz.abs();
+      if (ay >= ax && ay >= az) {
+        uv[i * 2] = x * k;
+        uv[i * 2 + 1] = z * k;
+        tan[i * 4] = 1;
+        tan[i * 4 + 3] = ny > 0 ? -1 : 1;
+      } else if (ax >= az) {
+        uv[i * 2] = z * k;
+        uv[i * 2 + 1] = y * k;
+        tan[i * 4 + 2] = 1;
+        tan[i * 4 + 3] = nx > 0 ? -1 : 1;
+      } else {
+        uv[i * 2] = x * k;
+        uv[i * 2 + 1] = y * k;
+        tan[i * 4] = 1;
+        tan[i * 4 + 3] = nz > 0 ? 1 : -1;
+      }
+    }
+    return (uv, tan);
+  }
 
   /// Quyosh va osmon yorug'ligi ranglarga singdirilgan nusxa. Kuchsizroq
   /// qurilmalarda og'ir PBR shader o'rniga oddiy rang chiziladi.
@@ -40,6 +90,35 @@ class MeshBuilder {
     return out;
   }
 
+  /// Uchburchaklarni sirti bo'yicha va [cell] metrli kataklarga ajratadi: ekranga tushmaydigan
+  /// kataklar umuman chizilmaydi. Juda katta uchburchaklar alohida qoladi.
+  List<MeshBuilder> split(double cell) {
+    final out = <(int, int, Finish), MeshBuilder>{};
+    for (var t = 0; t < _indices.length; t += 3) {
+      double at(int k, int axis) => _positions[_indices[t + k] * 3 + axis];
+      var wide = false;
+      for (final axis in const [0, 2]) {
+        final a = at(0, axis), b = at(1, axis), c = at(2, axis);
+        wide |= math.max(a, math.max(b, c)) - math.min(a, math.min(b, c)) >
+            cell;
+      }
+      final skin = _finishes[_indices[t]];
+      final key = wide
+          ? (1 << 30, 0, skin)
+          : ((at(0, 0) / cell).floor(), (at(0, 2) / cell).floor(), skin);
+      final m = out[key] ??= MeshBuilder()..finish = skin;
+      for (var k = 0; k < 3; k++) {
+        final v = _indices[t + k];
+        m._indices.add(m.vertexCount);
+        m._positions.addAll(_positions.getRange(v * 3, v * 3 + 3));
+        m._normals.addAll(_normals.getRange(v * 3, v * 3 + 3));
+        m._finishes.add(skin);
+        m._colors.addAll(_colors.getRange(v * 4, v * 4 + 4));
+      }
+    }
+    return out.values.toList();
+  }
+
   /// Dvigatel vertex ranglarini chiziqli (linear) fazoda kutadi.
   static double _linear(double c) => math.pow(c, 2.2).toDouble();
 
@@ -57,6 +136,7 @@ class MeshBuilder {
       ..add(_linear(c.g))
       ..add(_linear(c.b))
       ..add(c.a);
+    _finishes.add(finish);
     return vertexCount - 1;
   }
 
@@ -73,6 +153,73 @@ class MeshBuilder {
     final ic = _vertex(c, n, colorC ?? color);
     // Old tomon soat strelkasiga qarshi: (b-a)x(c-a) normal bilan bir tomonda.
     _indices.addAll(facing ? [ia, ib, ic] : [ia, ic, ib]);
+  }
+
+  /// Silliq sirt: [n] x [m] nuqtali to'r, normallar qo'shni yuzalardan
+  /// o'rtachalanadi. [out] — sirt umuman qaysi tomonga qaragani.
+  void grid(int n, int m, Vector3 Function(int i, int j) at,
+      Color Function(int i, int j) color, Vector3 Function(Vector3 p) out) {
+    final p = [
+      for (var i = 0; i < n; i++)
+        for (var j = 0; j < m; j++) at(i, j),
+    ];
+    final normals = [for (final _ in p) Vector3.zero()];
+    final faces = <(int, int, int)>[];
+    // Yo'nalish butun sirt uchun bitta: ovoz berish bilan aniqlanadi, aks
+    // holda qirralarda ayrim uchburchaklar teskari bo'lib qolardi.
+    var vote = 0.0;
+    for (var i = 0; i + 1 < n; i++) {
+      for (var j = 0; j + 1 < m; j++) {
+        final a = i * m + j, b = a + m, c = b + 1, d = a + 1;
+        for (final (x, y, z) in [(a, b, c), (a, c, d)]) {
+          final f = (p[y] - p[x]).cross(p[z] - p[x]);
+          if (f.length2 < 1e-12) continue;
+          vote += f.dot(out((p[x] + p[y] + p[z]) / 3).normalized());
+          normals[x].add(f);
+          normals[y].add(f);
+          normals[z].add(f);
+          faces.add((x, y, z));
+        }
+      }
+    }
+    final flip = vote < 0;
+    final ids = List.filled(p.length, -1);
+    int vertex(int k) {
+      if (ids[k] < 0) {
+        final c = normals[k];
+        if (flip) c.negate();
+        c.length2 > 1e-18 ? c.normalize() : c.setValues(0, 1, 0);
+        ids[k] = _vertex(p[k], c, color(k ~/ m, k % m));
+      }
+      return ids[k];
+    }
+
+    for (final (a, b, c) in faces) {
+      final ia = vertex(a), ib = vertex(b), ic = vertex(c);
+      _indices.addAll(flip ? [ia, ic, ib] : [ia, ib, ic]);
+    }
+  }
+
+  /// Egri chiziq bo'ylab yumaloq quvur.
+  void tube(List<Vector3> path, double Function(double t) radius, Color color,
+      {int sides = 8}) {
+    grid(path.length, sides + 1, (i, j) {
+      final a = path[math.max(0, i - 1)];
+      final b = path[math.min(path.length - 1, i + 1)];
+      final d = (b - a).normalized();
+      final ref = d.y.abs() > 0.9 ? v3(1, 0, 0) : v3(0, 1, 0);
+      final u = d.cross(ref).normalized(), w = u.cross(d);
+      final k = j * 2 * math.pi / sides;
+      return path[i] +
+          (u * math.cos(k) + w * math.sin(k)) *
+              radius(i / (path.length - 1));
+    }, (_, _) => color, (p) {
+      var best = path.first;
+      for (final q in path) {
+        if (q.distanceToSquared(p) < best.distanceToSquared(p)) best = q;
+      }
+      return p - best;
+    });
   }
 
   /// To'rtburchak; [far] berilsa, c va d uchlari shu rangga o'tib boradi.

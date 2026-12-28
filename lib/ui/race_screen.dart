@@ -5,10 +5,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
+import '../core/arena.dart';
 import '../core/car.dart';
-import '../core/track.dart';
 import '../net/game_client.dart';
 import '../net/race_session.dart';
+import 'power_art.dart';
+import 'scene3d/gfx.dart';
 import 'scene3d/race_view_3d.dart';
 import 'theme.dart';
 import 'track_art.dart';
@@ -38,11 +40,10 @@ class _RaceScreenState extends State<RaceScreen>
   static final bool _isTouch = defaultTargetPlatform == TargetPlatform.android ||
       defaultTargetPlatform == TargetPlatform.iOS;
 
-  /// Tanlov keyingi poygalarda ham saqlanadi.
-  static bool _prefer3d = true;
-
   RaceView3D? _view3d;
-  bool get _is3d => _prefer3d && _view3d != null;
+
+  /// 3D umuman ishga tushmadi: qurilma yoki drayver qo'llamaydi.
+  bool _failed = false;
 
   final _frame = _Frame();
   final _touch = _Touch();
@@ -50,7 +51,8 @@ class _RaceScreenState extends State<RaceScreen>
   final _focus = FocusNode();
   late final Ticker _ticker;
   Duration _last = Duration.zero;
-  double _sendIn = 0, _steer = 0, _zoom = 1;
+  double _fog = 0;
+  double _sendIn = 0, _steer = 0;
   bool _hit = false, _dialogOpen = false;
 
   RaceSession get s => widget.session;
@@ -62,24 +64,31 @@ class _RaceScreenState extends State<RaceScreen>
     _start3d();
   }
 
-  Future<void> _start3d({bool retry = false}) async {
-    final v = await RaceView3D.create(s, retry: retry);
+  Future<void> _start3d() async {
+    setState(() => _failed = false);
+    final v = await RaceView3D.create(s);
     if (!mounted) {
       v
         ?..confirmHealthy()
         ..dispose();
-    } else if (v != null || RaceView3D.blocked) {
-      setState(() => _view3d = v);
+      return;
     }
+    setState(() {
+      _view3d = v;
+      _failed = v == null;
+    });
   }
 
-  void _toggleView() {
-    if (_view3d != null) {
-      setState(() => _prefer3d = !_prefer3d);
-    } else if (RaceView3D.blocked) {
-      _prefer3d = true;
-      _start3d(retry: true);
-    }
+  /// Grafika darajasi poyga ichida ham almashadi: sahna qayta quriladi.
+  Future<void> _setQuality(GfxQuality q) async {
+    if (q == Gfx.quality) return;
+    await Gfx.save(q);
+    final old = _view3d;
+    setState(() => _view3d = null);
+    old
+      ?..confirmHealthy()
+      ..dispose();
+    await _start3d();
   }
 
   @override
@@ -99,14 +108,16 @@ class _RaceScreenState extends State<RaceScreen>
     if (dt <= 0) return;
     s.tick(dt, _readInput(dt));
 
+    _fog += ((s.car.dust > 0 ? 1.0 : 0.0) - _fog) * (1 - math.exp(-6 * dt));
     final hit = s.shake > 0.3;
     if (hit && !_hit && _isTouch) HapticFeedback.mediumImpact();
     _hit = hit;
 
     if (s.started) {
-      _marks.track(s.me.id, s.car.x, s.car.y, s.car.angle, s.car.sliding);
+      _marks.track(s.me.id, s.car.x, s.car.y, s.car.angle, s.car.sliding,
+          s.car.z);
       for (final r in s.remotes.values) {
-        _marks.track(r.info.id, r.x, r.y, r.angle, r.sliding);
+        _marks.track(r.info.id, r.x, r.y, r.angle, r.sliding && !r.airborne, r.z);
       }
       _sendIn -= dt;
       if (_sendIn <= 0) {
@@ -114,9 +125,7 @@ class _RaceScreenState extends State<RaceScreen>
         widget.client.send(s.stateMessage());
       }
     }
-    final target = 1 - 0.2 * (s.car.speed / Car.nitroSpeed).clamp(0.0, 1.0);
-    if (_is3d) _view3d!.update(dt, _marks);
-    _zoom += (target - _zoom) * (1 - math.exp(-2 * dt));
+    _view3d?.update(dt, _marks);
     _frame.bump();
   }
 
@@ -147,6 +156,10 @@ class _RaceScreenState extends State<RaceScreen>
       nitro: k(PhysicalKeyboardKey.shiftLeft, PhysicalKeyboardKey.shiftRight) ||
           _touch.nitro,
     );
+  }
+
+  void _use(int slot) {
+    if (slot < s.slots.length && !s.finished) widget.client.usePower(slot);
   }
 
   Future<void> _confirmLeave() async {
@@ -194,21 +207,33 @@ class _RaceScreenState extends State<RaceScreen>
                 e.logicalKey == LogicalKeyboardKey.escape) {
               _confirmLeave();
             }
-            if (e is KeyDownEvent &&
-                e.physicalKey == PhysicalKeyboardKey.keyC) {
-              _toggleView();
+            if (e is KeyDownEvent && !_dialogOpen) {
+              if (e.physicalKey == PhysicalKeyboardKey.keyQ) _use(0);
+              if (e.physicalKey == PhysicalKeyboardKey.keyE) _use(1);
             }
             return KeyEventResult.handled;
           },
           child: Stack(
             fit: StackFit.expand,
             children: [
-              RepaintBoundary(
-                child: CustomPaint(
-                    painter: _is3d
-                        ? RacePainter3D(_view3d!,
-                            MediaQuery.devicePixelRatioOf(context), _frame)
-                        : _RacePainter(s, _marks, () => _zoom, _frame)),
+              if (_view3d case final view?)
+                RepaintBoundary(
+                  child: CustomPaint(
+                      painter: RacePainter3D(view,
+                          MediaQuery.devicePixelRatioOf(context), _frame)),
+                )
+              else
+                _Loading(failed: _failed, onRetry: _start3d),
+              // Qum bo'roni ichida yo'l deyarli ko'rinmaydi.
+              IgnorePointer(
+                child: ListenableBuilder(
+                  listenable: _frame,
+                  builder: (_, _) => _fog < 0.02
+                      ? const SizedBox.shrink()
+                      : ColoredBox(
+                          color: const Color(0xFFD2A45C)
+                              .withValues(alpha: 0.72 * _fog)),
+                ),
               ),
               SafeArea(
                 minimum: const EdgeInsets.all(12),
@@ -251,16 +276,18 @@ class _RaceScreenState extends State<RaceScreen>
                       backgroundColor: Palette.night.withValues(alpha: 0.7)),
                   icon: const Icon(Icons.close_rounded),
                 ),
-                if (_view3d != null || RaceView3D.blocked)
-                  IconButton(
-                    tooltip: _is3d ? "Tepadan ko'rish" : "3D ko'rinish",
-                    onPressed: _toggleView,
-                    style: IconButton.styleFrom(
-                        backgroundColor: Palette.night.withValues(alpha: 0.7)),
-                    icon: Icon(_is3d
-                        ? Icons.map_rounded
-                        : Icons.view_in_ar_rounded),
-                  ),
+                PopupMenuButton<GfxQuality>(
+                  tooltip: 'Grafika',
+                  initialValue: Gfx.quality,
+                  onSelected: _setQuality,
+                  style: IconButton.styleFrom(
+                      backgroundColor: Palette.night.withValues(alpha: 0.7)),
+                  icon: const Icon(Icons.tune_rounded),
+                  itemBuilder: (_) => [
+                    for (final q in GfxQuality.values)
+                      PopupMenuItem(value: q, child: Text(q.title)),
+                  ],
+                ),
               ]),
             ],
           ),
@@ -271,9 +298,23 @@ class _RaceScreenState extends State<RaceScreen>
               listenable: _frame, builder: (_, _) => _CenterMessage(s)),
         ),
         Align(
+          alignment: Alignment.topCenter,
+          child: ListenableBuilder(
+              listenable: _frame, builder: (_, _) => _FightMessage(s)),
+        ),
+        Align(
           alignment: Alignment.bottomCenter,
           child: ListenableBuilder(
-              listenable: _frame, builder: (_, _) => _Speed(s)),
+              listenable: _frame,
+              builder: (_, _) => Row(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      if (!_isTouch) _slot(0),
+                      _Speed(s),
+                      if (!_isTouch) _slot(1),
+                    ],
+                  )),
         ),
         if (_isTouch) ...[
           Align(
@@ -282,7 +323,18 @@ class _RaceScreenState extends State<RaceScreen>
           ),
           Align(
             alignment: Alignment.bottomRight,
-            child: Row(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+              ListenableBuilder(
+                listenable: _frame,
+                builder: (_, _) => Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [_slot(0), _slot(1)]),
+              ),
+              const SizedBox(height: 10),
+              Row(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
@@ -297,9 +349,51 @@ class _RaceScreenState extends State<RaceScreen>
                     size: 84),
               ],
             ),
+            ]),
           ),
         ],
       ],
+    );
+  }
+
+  /// Kuch joyi: bosilsa yoki Q / E klavishida ishlaydi.
+  Widget _slot(int i) {
+    if (s.pickups.isEmpty) return const SizedBox.shrink();
+    final power = i < s.slots.length ? s.slots[i] : null;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: Semantics(
+        button: true,
+        label: power == null ? "Bo'sh kuch joyi" : 'Kuch: ${power.title}',
+        excludeSemantics: true,
+        child: Listener(
+          behavior: HitTestBehavior.opaque,
+          onPointerDown: (_) => _use(i),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Container(
+              width: 62,
+              height: 62,
+              padding: const EdgeInsets.all(4),
+              decoration: BoxDecoration(
+                color: Palette.night.withValues(alpha: 0.6),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                    width: 2,
+                    color: power == null
+                        ? Palette.sand.withValues(alpha: 0.25)
+                        : Palette.sand),
+              ),
+              child: CustomPaint(painter: PowerIcon(power)),
+            ),
+            if (!_isTouch)
+              Text(i == 0 ? 'Q' : 'E',
+                  style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
+                      shadows: _textShadow)),
+          ]),
+        ),
+      ),
     );
   }
 
@@ -366,6 +460,42 @@ class _Status extends StatelessWidget {
   }
 }
 
+/// Yuqoridagi jang xabarlari: burgut ogohlantirishi va kim kimga tekkani.
+class _FightMessage extends StatelessWidget {
+  const _FightMessage(this.s);
+  final RaceSession s;
+
+  @override
+  Widget build(BuildContext context) {
+    final gap = s.eagleGap;
+    final String text;
+    final Color color;
+    if (gap != null && !s.finished) {
+      text = gap < 500 ? 'Burgut yaqin: drift!' : 'Burgut sizni quvmoqda';
+      color = Palette.red;
+    } else if (s.raceTime - s.noticeAt < 1.8) {
+      text = s.notice;
+      color = s.noticeGood ? Palette.turquoise : Palette.saffron;
+    } else {
+      return const SizedBox.shrink();
+    }
+    return IgnorePointer(
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 230),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+            color: Palette.night.withValues(alpha: 0.82),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: color, width: 2)),
+        child: Text(text,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+                fontSize: 16, color: color, fontWeight: FontWeight.w800)),
+      ),
+    );
+  }
+}
+
 class _Speed extends StatelessWidget {
   const _Speed(this.s);
   final RaceSession s;
@@ -390,6 +520,26 @@ class _Speed extends StatelessWidget {
           style: const TextStyle(shadows: _textShadow),
         ),
         const SizedBox(height: 4),
+        if (s.pickups.isNotEmpty) ...[
+          Semantics(
+            label: 'Mashina holati ${s.health.round()} foiz',
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: SizedBox(
+                width: 170,
+                child: LinearProgressIndicator(
+                  value: s.health / Arena.fullHealth,
+                  minHeight: 7,
+                  color: s.health > 40
+                      ? const Color(0xFF7BC96F)
+                      : Palette.red,
+                  backgroundColor: Palette.night.withValues(alpha: 0.8),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 4),
+        ],
         Container(
           width: 170,
           height: 12,
@@ -437,6 +587,9 @@ class _CenterMessage extends StatelessWidget {
     } else if (s.finished) {
       text = 'Marra! ${s.position}-o\'rin';
       color = Palette.saffron;
+    } else if (s.car.fallen) {
+      text = 'Jarga tushdingiz';
+      color = Palette.red;
     } else if (s.wrongWay) {
       text = "Teskari yo'nalish";
       color = Palette.red;
@@ -574,88 +727,26 @@ class _HoldButtonState extends State<_HoldButton> {
   }
 }
 
-/// Tepadan ko'rinish: 3D ishlamasa yoki o'yinchi o'zi tanlasa.
-class _RacePainter extends CustomPainter {
-  _RacePainter(this.s, this.marks, this.zoom, Listenable repaint)
-      : art = TrackArt.of(s.track),
-        super(repaint: repaint);
-
-  final RaceSession s;
-  final SkidMarks marks;
-  final double Function() zoom;
-  final TrackArt art;
-  final _names = <int, TextPainter>{};
+/// Sahna tayyorlanguncha yoki 3D ishlamaganda ko'rinadigan fon.
+class _Loading extends StatelessWidget {
+  const _Loading({required this.failed, required this.onRetry});
+  final bool failed;
+  final VoidCallback onRetry;
 
   @override
-  void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
-    final car = s.car;
-    final scale = math.sqrt(size.width * size.height / (1250 * 680)) * zoom();
-    final wobble = s.shake * 9;
-    final cam = Offset(
-      car.x + car.vx * 0.22 + math.sin(s.raceTime * 71) * wobble,
-      car.y + car.vy * 0.22 + math.cos(s.raceTime * 83) * wobble,
-    );
-    final view = Rect.fromCenter(
-        center: cam, width: size.width / scale, height: size.height / scale);
-
-    canvas
-      ..clipRect(Offset.zero & size)
-      ..translate(size.width / 2, size.height / 2)
-      ..scale(scale)
-      ..translate(-cam.dx, -cam.dy);
-
-    art.paintGround(canvas, view);
-    if (marks.points.isNotEmpty) {
-      var path = Path();
-      for (var i = 0; i + 1 < marks.points.length; i += 2) {
-        path
-          ..moveTo(marks.points[i].dx, marks.points[i].dy)
-          ..lineTo(marks.points[i + 1].dx, marks.points[i + 1].dy);
-      }
-      canvas.drawPath(
-          path,
-          Paint()
-            ..color = const Color(0x66101116)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 5);
-    }
-
-    final night = s.track.theme == TrackTheme.night;
-    final flicker = (math.sin(s.raceTime * 60) + 1) / 2;
-    void draw(double x, double y, double a, int color, bool nitro) {
-      canvas
-        ..save()
-        ..translate(x, y)
-        ..rotate(a);
-      paintCar(canvas, carColors[color],
-          nitro: nitro, flicker: flicker, lights: night);
-      canvas.restore();
-    }
-
-    for (final r in s.remotes.values) {
-      if (!view.inflate(260).contains(Offset(r.x, r.y))) continue;
-      draw(r.x, r.y, r.angle, r.info.color, r.nitroOn);
-    }
-    draw(car.x, car.y, car.angle, s.me.color, car.nitroOn);
-    art.paintDecor(canvas, view);
-
-    for (final r in s.remotes.values) {
-      if (!view.contains(Offset(r.x, r.y))) continue;
-      final tp = _names[r.info.id] ??= TextPainter(
-        text: TextSpan(
-            text: r.info.name,
-            style: const TextStyle(
-                fontSize: 19,
-                fontWeight: FontWeight.w700,
-                color: Palette.sand,
-                shadows: _textShadow)),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      tp.paint(canvas, Offset(r.x - tp.width / 2, r.y - 52));
-    }
-  }
-
-  @override
-  bool shouldRepaint(_RacePainter old) => old.s != s;
+  Widget build(BuildContext context) => ColoredBox(
+        color: Palette.night,
+        child: Center(
+          child: failed
+              ? Column(mainAxisSize: MainAxisSize.min, children: [
+                  const Text("Bu qurilmada 3D grafika ishga tushmadi.\n"
+                      "Tizim va videokarta drayverini yangilab ko'ring.",
+                      textAlign: TextAlign.center),
+                  const SizedBox(height: 14),
+                  FilledButton(
+                      onPressed: onRetry, child: const Text('Qayta urinish')),
+                ])
+              : const CircularProgressIndicator(),
+        ),
+      );
 }

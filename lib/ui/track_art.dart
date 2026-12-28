@@ -3,21 +3,22 @@ import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../core/car.dart';
 import '../core/track.dart';
 import 'theme.dart';
 
 class Decor {
-  const Decor(this.pos, this.r);
+  const Decor(this.pos, this.r, {this.house = false});
   final Offset pos;
   final double r;
+  final bool house;
 }
 
-/// Trassa chizmasi: yo'llar bir marta quriladi va qayta ishlatiladi.
+/// Trassaning xaritadagi chizig'i va atrofidagi bezaklar joyi.
 class TrackArt {
-  TrackArt._(this.track) : colors = TrackColors.of(track.theme) {
+  TrackArt._(this.track) {
     center = _path();
     bounds = center.getBounds();
-    _buildKerbs();
     _buildDecor();
   }
 
@@ -25,11 +26,8 @@ class TrackArt {
   static TrackArt of(Track t) => _cache[t.id] ??= TrackArt._(t);
 
   final Track track;
-  final TrackColors colors;
   late final Path center;
   late final Rect bounds;
-  final _kerbRed = Path(), _kerbWhite = Path();
-  final _dashes = Path();
   final decor = <Decor>[];
   final spots = <Decor>[];
 
@@ -41,35 +39,22 @@ class TrackArt {
     return p..close();
   }
 
-  void _buildKerbs() {
-    for (var i = 0; i < track.count; i++) {
-      final s = i * track.spacing;
-      final k = track.curvature[i];
-      if (k.abs() > 1 / 620) {
-        // Kerb burilishning ichki tomonida.
-        final lat = (Track.roadHalf - 5) * k.sign;
-        final a = track.pointAt(s, lat);
-        final b = track.pointAt(s + track.spacing, lat);
-        (i.isEven ? _kerbRed : _kerbWhite)
-          ..moveTo(a.$1, a.$2)
-          ..lineTo(b.$1, b.$2);
-      }
-      if (i % 5 < 2) {
-        final a = track.pointAt(s), b = track.pointAt(s + track.spacing);
-        _dashes
-          ..moveTo(a.$1, a.$2)
-          ..lineTo(b.$1, b.$2);
-      }
-    }
-  }
-
   void _buildDecor() {
     final rnd = math.Random(track.id.length * 7 + 3);
     final area = bounds.inflate(2200);
-    for (var n = 0; n < 1500; n++) {
+    // Kattaroq xaritada bezak ham ko'proq, zichlik bir xil qoladi.
+    final total = track.hilly ? 3600 : 1500;
+    final village = track.hilly ? track.pointAt(track.length * 0.94) : null;
+    final lake = track.lake;
+    for (var n = 0; n < total; n++) {
       final p = Offset(area.left + rnd.nextDouble() * area.width,
           area.top + rnd.nextDouble() * area.height);
       final r = 22 + rnd.nextDouble() * 34;
+      if (lake != null) {
+        final ex = (p.dx - lake.$1) / (lake.$3 + 160);
+        final ey = (p.dy - lake.$2) / (lake.$4 + 160);
+        if (ex * ex + ey * ey < 1) continue;
+      }
       if (n < 600) {
         spots.add(Decor(p, r * 2.2));
         continue;
@@ -77,10 +62,18 @@ class TrackArt {
       var clear = true;
       for (var i = 0; i < track.count && clear; i += 2) {
         final dx = p.dx - track.xs[i], dy = p.dy - track.ys[i];
-        final need = Track.wallHalf + r + 24;
+        final need = track.halves[i] +
+            Track.shoulder +
+            r +
+            24 +
+            (track.hilly ? 50 + track.heights[i] * 0.3 : 0);
         clear = dx * dx + dy * dy > need * need;
       }
-      if (clear) decor.add(Decor(p, r));
+      if (!clear) continue;
+      // Start oldidagi qishloq: yo'l yaqinida uylar daraxtdan ko'p.
+      final near = village != null &&
+          (p - Offset(village.$1, village.$2)).distance < 1900;
+      decor.add(Decor(p, r, house: near && n % 5 < 2));
     }
   }
 
@@ -90,89 +83,14 @@ class TrackArt {
     ..strokeJoin = StrokeJoin.round
     ..strokeWidth = w;
 
-  late final _wall = _stroke(colors.wall, Track.wallHalf * 2 + 16);
-  late final _shoulder = _stroke(colors.shoulder, Track.wallHalf * 2);
-  late final _edge =
-      _stroke(const Color(0xDDF4F1EA), Track.roadHalf * 2 + 4);
-  late final _road = _stroke(colors.road, Track.roadHalf * 2 - 6);
-  late final _dash = _stroke(const Color(0x55F4F1EA), 4);
-  late final _red = _stroke(const Color(0xFFD7352C), 14);
-  late final _white = _stroke(const Color(0xFFF4F1EA), 14);
-
-  void paintGround(Canvas canvas, Rect view) {
-    canvas.drawRect(view, Paint()..color = colors.ground);
-    final spot = Paint()..color = colors.groundDetail;
-    for (final d in spots) {
-      if (view.inflate(d.r * 2).contains(d.pos)) {
-        canvas.drawOval(
-            Rect.fromCenter(center: d.pos, width: d.r * 2.4, height: d.r),
-            spot);
-      }
-    }
-    canvas
-      ..drawPath(center, _wall)
-      ..drawPath(center, _shoulder)
-      ..drawPath(center, _edge)
-      ..drawPath(center, _road)
-      ..drawPath(_dashes, _dash)
-      ..drawPath(_kerbRed, _red)
-      ..drawPath(_kerbWhite, _white);
-    _paintStart(canvas);
-  }
-
-  void _paintStart(Canvas canvas) {
-    canvas
-      ..save()
-      ..translate(track.xs[0], track.ys[0])
-      ..rotate(track.angles[0]);
-    const n = 12;
-    const cell = (Track.roadHalf * 2 - 6) / n;
-    final light = Paint()..color = const Color(0xFFF4F1EA);
-    final dark = Paint()..color = const Color(0xFF17191F);
-    for (var col = 0; col < 2; col++) {
-      for (var i = 0; i < n; i++) {
-        canvas.drawRect(
-            Rect.fromLTWH((col - 1) * cell, -Track.roadHalf + 3 + i * cell,
-                cell, cell),
-            (i + col).isEven ? light : dark);
-      }
-    }
-    canvas.restore();
-  }
-
-  /// Daraxtlar / binolar — mashinalar ustidan chiziladi.
-  void paintDecor(Canvas canvas, Rect view) {
-    final base = Paint()..color = colors.decor;
-    final top = Paint()..color = colors.decorTop;
-    final shadow = Paint()..color = const Color(0x33000000);
-    final window = Paint()..color = const Color(0xFFFFD166);
-    for (final d in decor) {
-      if (!view.inflate(d.r * 2).contains(d.pos)) continue;
-      final p = d.pos, r = d.r;
-      if (track.theme == TrackTheme.night) {
-        final box = Rect.fromCenter(center: p, width: r * 2, height: r * 1.7);
-        canvas
-          ..drawRect(box.shift(const Offset(10, 12)), shadow)
-          ..drawRect(box, base)
-          ..drawRect(box.deflate(6), top);
-        for (var i = 0; i < 3; i++) {
-          canvas.drawRect(
-              Rect.fromLTWH(box.left + 12 + i * r * 0.55, box.top + 14, 7, 7),
-              window);
-        }
-      } else {
-        canvas
-          ..drawCircle(p + const Offset(8, 11), r, shadow)
-          ..drawCircle(p, r, base)
-          ..drawCircle(p - Offset(r * 0.2, r * 0.24), r * 0.62, top);
-      }
-    }
-  }
 }
 
 /// Mashinani markazi (0,0), burni +x tomonga qarab chizadi.
 void paintCar(Canvas canvas, Color color,
-    {bool nitro = false, double flicker = 0, bool lights = false}) {
+    {bool nitro = false,
+    double flicker = 0,
+    bool lights = false,
+    CarKind kind = CarKind.karvon}) {
   if (lights) {
     final beam = Path()
       ..moveTo(24, -8)
@@ -217,6 +135,65 @@ void paintCar(Canvas canvas, Color color,
       ..drawRRect(box(x, 9, x + 10, 15, 2), black);
   }
   final dark = Color.lerp(color, Colors.black, 0.35)!;
+  final body = Paint()..color = color, edge = Paint()..color = dark;
+  final glass = Paint()..color = const Color(0xFF7FA8C9);
+  final cream = Paint()..color = const Color(0xFFF4F1EA);
+  switch (kind) {
+    case CarKind.karvon:
+      break;
+    case CarKind.lochin:
+      // Tor burun, orqada yoyilgan qanotlar, ochiq haydovchi o'rni.
+      final wing = Path()
+        ..moveTo(9, -7)
+        ..lineTo(-22, -13)
+        ..lineTo(-22, 13)
+        ..lineTo(9, 7)
+        ..close();
+      final nose = Path()
+        ..moveTo(27, -2)
+        ..lineTo(-2, -7)
+        ..lineTo(-25, -5)
+        ..lineTo(-25, 5)
+        ..lineTo(-2, 7)
+        ..lineTo(27, 2)
+        ..close();
+      canvas
+        ..drawPath(wing, edge)
+        ..drawPath(nose, body)
+        ..drawRRect(box(20, -11, 24, 11, 2), black)
+        ..drawRRect(box(-27, -14, -21, -10, 1), body)
+        ..drawRRect(box(-27, 10, -21, 14, 1), body)
+        ..drawRRect(box(-10, -4, 4, 4, 3), black)
+        ..drawCircle(const Offset(-5, 0), 3, cream);
+      return;
+    case CarKind.arxar:
+      canvas
+        ..drawRRect(box(-25, -13, 25, 13, 4), edge)
+        ..drawRRect(box(-24, -11.5, 23, 11.5, 3), body)
+        ..drawRRect(box(3, -10, 11, 10, 2), glass)
+        ..drawRRect(box(-22, -9.5, 4, 9.5, 2), edge)
+        ..drawRRect(box(-19, -6.5, -8, 6.5, 1),
+            Paint()..color = const Color(0xFF8C6B45))
+        ..drawRRect(box(-6, -4, 1, 6, 1),
+            Paint()..color = const Color(0xFF4F6B55))
+        ..drawRRect(box(24, -10, 27, 10, 1), black);
+      return;
+    case CarKind.qorgon:
+      canvas
+        ..drawRRect(box(-27, -15, 26, 15, 3), edge)
+        ..drawRRect(box(-26, -13, 25, 13, 3), body)
+        ..drawRRect(box(-17, -10.5, 4, 10.5, 3), black)
+        ..drawRRect(box(-16, -9, -2, 9, 2), body)
+        ..drawRRect(box(0, -9, 3.5, 9, 1), glass)
+        ..drawRRect(box(8, -4, 18, 4, 1), edge)
+        ..drawRRect(box(25, -14, 29, 14, 1), black);
+      for (final y in const [-10.0, -5.0, 0.0, 5.0, 10.0]) {
+        canvas.drawRect(
+            Rect.fromCenter(center: Offset(27, y), width: 3, height: 2.6),
+            cream);
+      }
+      return;
+  }
   canvas
     ..drawRRect(box(-26, -13, 26, 13, 8), Paint()..color = dark)
     ..drawRRect(box(-25, -11.5, 25, 11.5, 7), Paint()..color = color)

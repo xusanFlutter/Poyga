@@ -8,9 +8,11 @@ void main() {
   for (final track in Track.all) {
     group(track.name, () {
       test('geometriya: burilishlar keng, qismlar bir-biriga tegmaydi', () {
-        final maxK = track.maxCurvature(0, track.length);
-        expect(1 / maxK, greaterThan(Track.wallHalf + 10),
-            reason: 'burilish radiusi devordan katta bo\'lishi kerak');
+        for (var i = 0; i < track.count; i++) {
+          expect(1 / track.curvature[i].abs(),
+              greaterThan(track.halves[i] + Track.shoulder + 10),
+              reason: 'burilish radiusi devordan katta bo\'lishi kerak');
+        }
         final arc = 3.5 * Track.wallHalf;
         for (var i = 0; i < track.count; i++) {
           for (var j = i + 1; j < track.count; j++) {
@@ -19,7 +21,9 @@ void main() {
             if (along < arc) continue;
             final d = math.sqrt(math.pow(track.xs[i] - track.xs[j], 2) +
                 math.pow(track.ys[i] - track.ys[j], 2));
-            expect(d, greaterThan(2 * Track.wallHalf + 14),
+            final need = track.halves[i] + track.halves[j] +
+                2 * Track.shoulder + 14;
+            expect(d, greaterThan(need),
                 reason: 'nuqtalar $i va $j juda yaqin');
           }
         }
@@ -29,14 +33,14 @@ void main() {
         final car = Car()..placeOnGrid(track, 0);
         final bot = BotDriver(skill: 0.95, lane: 0);
         var t = 0.0, grass = 0;
-        while (car.progress < track.length * 3 && t < 240) {
+        while (car.progress < track.length * 3 && t < 300) {
           car.step(track, bot.drive(car, track), 1 / 60);
           if (car.lateral.abs() > Track.roadHalf) grass++;
           t += 1 / 60;
         }
         printOnFailure('vaqt $t');
         expect(car.progress, greaterThanOrEqualTo(track.length * 3));
-        expect(t / 3, inInclusiveRange(10, 45));
+        expect(t / 3, inInclusiveRange(10, 90));
         expect(grass / 60, lessThan(t * 0.05));
         // ignore: avoid_print
         print('${track.name}: ${track.length.round()} birlik, '
@@ -62,6 +66,159 @@ void main() {
       car.step(track, const CarInput(brake: 1), 1 / 60);
     }
     expect(car.progress, lessThan(-500));
+  });
+
+  group('Qamchiq: balandlik', () {
+    final track = Track.byId('qamchiq');
+    final gap = track.voids.indexOf(true) * track.spacing;
+
+    /// Jardan [run] masofa oldin [speed] tezlikda qo'yilgan mashina.
+    Car before(double run, double speed) {
+      final car = Car()..placeAt(track, gap - run, 0);
+      return car
+        ..vx = math.cos(car.angle) * speed
+        ..vy = math.sin(car.angle) * speed;
+    }
+
+    test('tez mashina jardan sakrab o\'tadi', () {
+      final car = before(300, 560);
+      var flew = false;
+      for (var i = 0; i < 240; i++) {
+        car.step(track, const CarInput(throttle: 1), 1 / 120);
+        flew |= car.airborne && track.isVoid(car.progress);
+        expect(car.fallen, isFalse);
+      }
+      expect(flew, isTrue);
+      expect(car.airborne, isFalse);
+      expect(car.z, closeTo(track.heightAt(car.progress), 0.01));
+      expect(track.gapAhead(car.progress - 60, 60), isFalse);
+    });
+
+    test('botlar uch aylanada biror marta ham jarga tushmaydi', () {
+      for (final (skill, lane) in [(0.74, 40.0), (0.85, -40.0), (0.95, 30.0)]) {
+        final car = Car()..placeOnGrid(track, 1);
+        final bot = BotDriver(skill: skill, lane: lane);
+        while (car.progress < track.length * 3) {
+          car.step(track, bot.drive(car, track), 1 / 60);
+          expect(car.fallen, isFalse, reason: '$skill, s=${car.progress}');
+        }
+      }
+    });
+
+    test('jarga tushgan bot ham har safar yo\'lida davom etadi', () {
+      for (var i = 0; i < track.count; i += 25) {
+        final car = Car()..placeAt(track, i * track.spacing, 0);
+        final from = car.progress;
+        final bot = BotDriver(skill: 0.74, lane: 0);
+        for (var t = 0; t < 60 * 12; t++) {
+          car.step(track, bot.drive(car, track), 1 / 60);
+        }
+        expect(car.progress - from, greaterThan(1500), reason: 'nuqta $i');
+      }
+    });
+
+    test('sekin mashina jarga tushadi va narigi tomonda davom etadi', () {
+      final car = before(60, 220);
+      var t = 0.0, fell = 0.0;
+      while (t < 5) {
+        car.step(track, const CarInput(), 1 / 120);
+        t += 1 / 120;
+        if (car.fallen) fell += 1 / 120;
+        if (fell > 0 && !car.fallen) break;
+      }
+      expect(fell, closeTo(Car.fallSeconds, 0.05));
+      expect(track.isVoid(car.progress), isFalse);
+      expect(car.progress, greaterThan(gap));
+      expect(car.speed, greaterThan(100));
+    });
+
+    test('devorsiz chekkadan chiqqan mashina jarga tushadi', () {
+      final s = (track.cliffRight.indexOf(true) + 10) * track.spacing;
+      final car = Car()..placeAt(track, s, 0);
+      car.angle += math.pi / 2;
+      car
+        ..vx = math.cos(car.angle) * 300
+        ..vy = math.sin(car.angle) * 300;
+      for (var i = 0; i < 120 && !car.fallen; i++) {
+        car.step(track, const CarInput(), 1 / 120);
+      }
+      expect(car.fallen, isTrue);
+    });
+
+    test('silliq yo\'lda g\'ildirak yerdan uzilmaydi', () {
+      final car = Car()..placeOnGrid(track, 0);
+      final bot = BotDriver(skill: 1, lane: 0);
+      final lips = [
+        for (var i = 0; i < track.count; i++)
+          if (track.heights[i] != track.bases[i]) i * track.spacing,
+      ];
+      expect(lips.length, 3);
+      while (car.progress < track.length) {
+        car.step(track, bot.drive(car, track), 1 / 120);
+        if (!car.airborne) continue;
+        final near = lips.any((l) =>
+            car.progress > l - 25 && car.progress < l + 1300);
+        expect(near, isTrue, reason: 's=${car.progress}');
+      }
+    });
+
+    test('tepadagi mashina pastdagisiga urilmaydi', () {
+      final a = Car()..z = 50;
+      expect(a.collide(10, 0, 0, 0, 0), 0);
+      expect(a.collide(10, 0, 0, 0, 45), greaterThan(0));
+    });
+  });
+
+  test('sinflar muvozanatda: aylana vaqti farqi 4% dan oshmaydi', () {
+    double total(CarKind k) {
+      var sum = 0.0;
+      for (final track in Track.all) {
+        final car = Car(k)..placeOnGrid(track, 0);
+        final bot = BotDriver(skill: 0.95, lane: 0);
+        var t = 0.0;
+        while (car.progress < track.length * 2) {
+          car.step(track, bot.drive(car, track), 1 / 60);
+          expect(car.fallen, isFalse, reason: '${k.name} jarga tushdi');
+          t += 1 / 60;
+        }
+        sum += t / track.length;
+      }
+      return sum;
+    }
+
+    final all = CarKind.values.map(total).toList()..sort();
+    expect(all.last / all.first, lessThan(1.04));
+  });
+
+  test('har sinfning ustunligi haqiqiy', () {
+    final track = Track.all.first;
+    double after(CarKind k, double seconds, double lateral) {
+      final car = Car(k)..placeAt(track, 0, lateral);
+      for (var t = 0.0; t < seconds; t += 1 / 120) {
+        car.step(track, const CarInput(throttle: 1), 1 / 120);
+      }
+      return car.speed;
+    }
+
+    final others = CarKind.values.toSet();
+    expect(
+        others
+            .difference({CarKind.lochin})
+            .every((k) => after(CarKind.lochin, 0.6, 0) > after(k, 0.6, 0)),
+        isTrue,
+        reason: 'Lochin joyidan eng tez qo\'zg\'aladi');
+    expect(
+        others
+            .difference({CarKind.arxar})
+            .every((k) => after(CarKind.arxar, 1, 100) > after(k, 1, 100)),
+        isTrue,
+        reason: 'Arxar chekkada eng tez');
+    // Og'ir mashina yengilini ko'proq suradi.
+    final light = Car(CarKind.lochin)..vx = 100;
+    final heavy = Car(CarKind.qorgon)..vx = 100;
+    light.collide(30, 0, 0, 0, 0, CarKind.qorgon.mass);
+    heavy.collide(30, 0, 0, 0, 0, CarKind.lochin.mass);
+    expect(heavy.vx, greaterThan(light.vx + 40));
   });
 
   test('to\'qnashuv mashinalarni ajratadi', () {

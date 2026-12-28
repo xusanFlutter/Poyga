@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import '../core/car.dart';
 import '../core/track.dart';
 import 'discovery.dart';
 import 'race_server.dart';
@@ -14,12 +15,14 @@ enum Stage { home, connecting, lobby, race, results }
 enum GameMode { solo, host, guest }
 
 class RaceResult {
-  const RaceResult(this.id, this.name, this.color, this.ms, this.best);
+  const RaceResult(this.id, this.name, this.color, this.ms, this.best,
+      [this.kind = CarKind.karvon]);
 
   final int id;
   final String name;
   final int color;
   final int? ms, best;
+  final CarKind kind;
 }
 
 /// Ilovaning butun tarmoq holati. UI shu obyektni tinglaydi.
@@ -34,6 +37,7 @@ class GameClient extends ChangeNotifier {
   String code = '';
   int myId = 0, hostId = 0, laps = 3, bots = 3;
   Track track = Track.all.first;
+  bool powers = true;
   List<PlayerInfo> players = const [];
   List<RaceResult> results = const [];
   RaceSession? session;
@@ -45,13 +49,16 @@ class GameClient extends ChangeNotifier {
 
   bool get isHost => myId == hostId;
 
-  Future<void> playSolo(String name, int color) =>
-      _hostGame(GameMode.solo, name, color);
+  Future<void> playSolo(String name, int color,
+          [CarKind kind = CarKind.karvon]) =>
+      _hostGame(GameMode.solo, name, color, kind);
 
-  Future<void> hostLan(String name, int color) =>
-      _hostGame(GameMode.host, name, color);
+  Future<void> hostLan(String name, int color,
+          [CarKind kind = CarKind.karvon]) =>
+      _hostGame(GameMode.host, name, color, kind);
 
-  Future<void> _hostGame(GameMode m, String name, int color) async {
+  Future<void> _hostGame(
+      GameMode m, String name, int color, CarKind kind) async {
     final attempt = await _begin(m);
     try {
       final server = m == GameMode.solo
@@ -67,12 +74,14 @@ class GameClient extends ChangeNotifier {
       if (attempt == _attempt) await leave("Serverni ishga tushirib bo'lmadi");
       return;
     }
-    await _connect(attempt, {'t': 'create', 'name': name, 'color': color});
+    await _connect(attempt,
+        {'t': 'create', 'name': name, 'color': color, 'k': kind.name});
   }
 
   /// [room] `null` bo'lsa, serverda yangi xona ochiladi.
   Future<void> joinServer(
-      ServerAddress server, String? room, String name, int color) async {
+      ServerAddress server, String? room, String name, int color,
+      [CarKind kind = CarKind.karvon]) async {
     final attempt = await _begin(GameMode.guest);
     address = server;
     await _connect(attempt, {
@@ -80,6 +89,7 @@ class GameClient extends ChangeNotifier {
       'room': ?room,
       'name': name,
       'color': color,
+      'k': kind.name,
     });
   }
 
@@ -117,7 +127,7 @@ class GameClient extends ChangeNotifier {
       },
       onError: (_) {},
     );
-    send(hello);
+    send({...hello, 'v': RaceServer.protocol});
   }
 
   void send(Map<String, dynamic> msg) {
@@ -146,13 +156,16 @@ class GameClient extends ChangeNotifier {
     notifyListeners();
   }
 
-  void configure({String? track, int? laps, int? bots}) => send({
+  void configure({String? track, int? laps, int? bots, bool? powers}) => send({
+        'powers': ?powers,
         't': 'config',
         'track': ?track,
         'laps': ?laps,
         'bots': ?bots,
       });
 
+  void chooseCar(CarKind kind) => send({'t': 'car', 'k': kind.name});
+  void usePower(int slot) => send({'t': 'use', 'i': slot});
   void startRace() => send({'t': 'start'});
   void backToLobby() => send({'t': 'lobby'});
 
@@ -162,6 +175,7 @@ class GameClient extends ChangeNotifier {
         unawaited(leave(switch (m['code']) {
           'racing' => 'Bu xonada poyga ketmoqda. Tugashini kuting.',
           'full' => "Joy qolmagan",
+          'version' => "O'yin versiyalari har xil. Hammada yangisini o'rnating.",
           _ => 'Xona topilmadi',
         }));
       case 'room':
@@ -171,10 +185,11 @@ class GameClient extends ChangeNotifier {
         track = Track.byId(m['track'] as String);
         laps = m['laps'] as int;
         bots = m['bots'] as int;
+        powers = m['powers'] as bool;
         players = [
           for (final p in m['players'] as List)
             PlayerInfo(p['id'] as int, p['name'] as String, p['color'] as int,
-                p['bot'] as bool),
+                p['bot'] as bool, CarKind.byName(p['k'])),
         ];
         // Poyga paytida chiqib ketgan mashinalarni olib tashlaymiz.
         final ids = {for (final p in players) p.id};
@@ -198,11 +213,13 @@ class GameClient extends ChangeNotifier {
       case 'snap':
         // Har kadrda UI o'zi yangilanadi, bu yerda notify shart emas.
         session?.onSnapshot(m);
+      case 'fx':
+        session?.onEvent(m);
       case 'results':
         results = [
           for (final r in m['list'] as List)
             RaceResult(r['id'] as int, r['name'] as String, r['color'] as int,
-                r['ms'] as int?, r['best'] as int?),
+                r['ms'] as int?, r['best'] as int?, CarKind.byName(r['k'])),
         ];
         stage = Stage.results;
         notifyListeners();

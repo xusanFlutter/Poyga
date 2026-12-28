@@ -1,11 +1,15 @@
 import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:poyga/core/arena.dart';
+import 'package:poyga/core/car.dart';
 import 'package:poyga/core/track.dart';
 import 'package:poyga/ui/scene3d/car_mesh.dart';
 import 'package:poyga/ui/scene3d/mesh_builder.dart';
+import 'package:poyga/ui/scene3d/power_mesh.dart';
 import 'package:poyga/ui/scene3d/race_view_3d.dart';
 import 'package:poyga/ui/scene3d/world_mesh.dart';
+import 'package:poyga/ui/scene3d/textures.dart';
 import 'package:poyga/ui/theme.dart';
 
 void check(MeshBuilder m, String name, {required int maxVertices}) {
@@ -20,8 +24,13 @@ void check(MeshBuilder m, String name, {required int maxVertices}) {
     final a = ix[t] * 3, b = ix[t + 1] * 3, c = ix[t + 2] * 3;
     final u = v3(p[b] - p[a], p[b + 1] - p[a + 1], p[b + 2] - p[a + 2]);
     final w = v3(p[c] - p[a], p[c + 1] - p[a + 1], p[c + 2] - p[a + 2]);
-    final front = u.cross(w).dot(v3(n[a], n[a + 1], n[a + 2]));
-    if (front <= -1e-6) fail('$name: teskari uchburchak $t');
+    // Silliq sirtda uchlar normali har xil: uchalasining yig'indisi olinadi.
+    final face = u.cross(w);
+    final sum = v3(n[a] + n[b] + n[c], n[a + 1] + n[b + 1] + n[c + 1],
+        n[a + 2] + n[b + 2] + n[c + 2]);
+    // O'tkir qirrada silliq normal biroz og'adi, teskari yuzada esa -1 ga
+    // yaqin bo'ladi.
+    if (face.dot(sum) < -0.35 * face.length * sum.length - 1e-9) fail('$name: teskari uchburchak $t');
   }
 }
 
@@ -29,27 +38,69 @@ void main() {
   for (final track in Track.all) {
     test('${track.name}: 3D dunyo to\'g\'ri quriladi', () {
       final w = WorldMesh(track);
-      check(w.lit, 'dunyo', maxVertices: 400000);
+      check(w.lit, 'dunyo', maxVertices: 900000);
       if (track.theme == TrackTheme.night) {
         check(w.glow, 'neon', maxVertices: 400000);
       }
       check(buildSky(track.theme), 'osmon', maxVertices: 20000);
+      check(buildSky(track.theme, mountainsOnly: true), 'tog\'lar',
+          maxVertices: 20000);
+      final plain = WorldMesh(track, rich: false);
+      expect(plain.lit.vertexCount, lessThan(w.lit.vertexCount + 1));
+      check(plain.lit, 'yengil dunyo', maxVertices: 400000);
+      if (track.hilly) {
+        final all = w.lit.positions;
+        final ys = [for (var i = 1; i < all.length; i += 3 * 97) all[i]];
+        expect(ys.reduce(math.max), greaterThan(40), reason: 'tog\' baland');
+      }
       // ignore: avoid_print
       print('${track.name}: ${w.lit.indices.length ~/ 3} + '
           '${w.glow.indices.length ~/ 3} uchburchak');
     });
   }
 
-  test('mashina qismlari to\'g\'ri', () {
-    final body = buildCarBody(carColors.first);
-    check(body, 'kuzov', maxVertices: 5000);
-    check(buildWheels(), 'g\'ildirak', maxVertices: 5000);
-    check(buildCarLights(), 'chiroq', maxVertices: 100);
+  for (final kind in CarKind.values) {
+    test('${kind.title}: mashina qismlari to\'g\'ri', () {
+      final m = buildCarModel(carColors.first, kind);
+      for (final (name, part) in [
+        ('kuzov', m.paint), ('oyna', m.glass), ('plastik', m.trim), //
+        ('metall', m.metal), ('chiroq', m.lights), ('shina', m.tire),
+        ('disk', m.rim),
+      ]) {
+        check(part, '${kind.name}: $name', maxVertices: 30000);
+        final n = part.normals;
+        for (var i = 0; i < n.length; i += 3) {
+          expect(n[i] * n[i] + n[i + 1] * n[i + 1] + n[i + 2] * n[i + 2],
+              closeTo(1, 0.01), reason: '${kind.name}: $name normal');
+        }
+      }
+      final all = m.paint.positions;
+      final xs = [for (var i = 0; i < all.length; i += 3) all[i]];
+      expect(xs.reduce(math.max) - xs.reduce(math.min), closeTo(4.2, 0.35));
+      // ignore: avoid_print
+      print('${kind.title}: ${[
+        m.paint, m.glass, m.trim, m.metal, m.lights, //
+        m.tire, m.tire, m.tire, m.tire, m.rim, m.rim, m.rim, m.rim,
+      ].fold(0, (n, p) => n + p.indices.length ~/ 3)} uchburchak');
+    });
+  }
+
+  test('kuchlar modellari to\'g\'ri', () {
+    for (final p in Power.values) {
+      check(buildPickup(p), p.name, maxVertices: 2000);
+    }
+    check(buildEagleBody(), 'burgut', maxVertices: 1000);
+    check(buildEagleWing(1), 'qanot', maxVertices: 100);
+    check(buildShield(), 'gumbaz', maxVertices: 2000);
+    check(buildStorm(), 'bo\'ron', maxVertices: 1000);
+    check(buildRope(), 'arqon', maxVertices: 1000);
+    check(buildWind(), 'shamol', maxVertices: 200);
+  });
+
+  test('alanga, nur va soya to\'g\'ri', () {
     check(buildFlame(), 'alanga', maxVertices: 1000);
     check(buildBeams(), 'fara', maxVertices: 100);
     check(buildBlobShadow(), 'soya', maxVertices: 100);
-    final xs = [for (var i = 0; i < body.positions.length; i += 3) body.positions[i]];
-    expect(xs.reduce(math.max) - xs.reduce(math.min), closeTo(4.2, 0.3));
   });
 
   test('singdirilgan yorug\'lik: quyoshli tomon soyadagidan yorqinroq', () {
@@ -67,6 +118,56 @@ void main() {
 
     expect(at(-1), greaterThan(at(1)));
     expect(at(1), greaterThan(0));
+  });
+
+  test('bo\'laklashda bironta uchburchak yo\'qolmaydi', () {
+    final w = WorldMesh(Track.byId('qamchiq')).lit;
+    final parts = w.split(130);
+    expect(parts.length, inInclusiveRange(10, 300));
+    expect(parts.fold(0, (n, m) => n + m.indices.length), w.indices.length);
+    for (final m in parts) {
+      expect(m.colors.length, m.vertexCount * 4);
+      expect(m.normals.length, m.vertexCount * 3);
+    }
+    // ignore: avoid_print
+    print('bo\'laklar: ${parts.length}');
+  });
+
+  test('teksturalar choksiz va normal xarita to\'g\'ri', () {
+    final all = generateTextures(64);
+    expect(all.keys.toSet(), Finish.values.toSet()..remove(Finish.plain));
+    for (final MapEntry(key: f, value: t) in all.entries) {
+      expect(t.color.length, 64 * 64 * 4);
+      for (var i = 0; i < t.normal.length; i += 4) {
+        final x = t.normal[i] / 127.5 - 1, y = t.normal[i + 1] / 127.5 - 1;
+        final z = t.normal[i + 2] / 127.5 - 1;
+        expect(x * x + y * y + z * z, closeTo(1, 0.05), reason: f.name);
+      }
+      // Chap va o'ng chetlari orasidagi farq ichkaridagidan katta emas.
+      double diff(int a, int b) {
+        var sum = 0.0;
+        for (var y = 0; y < 64; y++) {
+          sum += (t.color[(y * 64 + a) * 4] - t.color[(y * 64 + b) * 4]).abs();
+        }
+        return sum / 64;
+      }
+
+      expect(diff(63, 0), lessThan(diff(31, 32) * 2.5 + 6), reason: f.name);
+    }
+  });
+
+  test('tekstura koordinatasi va tangens har sirtda mos', () {
+    final m = MeshBuilder()
+      ..finish = Finish.rock
+      ..box(v3(3, 0, 5), 1, 2, 0, 4, carColors[0]);
+    final (uv, tan) = m.uvAndTangents;
+    expect(uv.length, m.vertexCount * 2);
+    for (var i = 0; i < m.vertexCount; i++) {
+      final n = m.normals.sublist(i * 3, i * 3 + 3);
+      final t = tan.sublist(i * 4, i * 4 + 4);
+      expect(n[0] * t[0] + n[1] * t[1] + n[2] * t[2], closeTo(0, 1e-5));
+      expect(t[3].abs(), 1);
+    }
   });
 
   test('2D dagi o\'ng tomon 3D da ham o\'ng tomon', () {

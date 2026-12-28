@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:poyga/core/arena.dart';
 import 'package:poyga/core/car.dart';
 import 'package:poyga/core/track.dart';
 import 'package:poyga/net/discovery.dart';
@@ -43,6 +44,54 @@ void main() {
     await until(() => b.laps == 1 && b.players.length == 2);
   }
 
+  test('kuch: trassadan olinadi, ishlatiladi va hammaga ko\'rinadi', () async {
+    await bothInLobby();
+    a.startRace();
+    await until(() => a.session != null && b.session != null);
+    final s = a.session!;
+    final driver = BotDriver(skill: 1, lane: 0);
+    final sw = Stopwatch()..start();
+    var last = 0;
+    void drive() {
+      final now = sw.elapsedMilliseconds;
+      s.tick((now - last) / 1000, driver.drive(s.car, s.track));
+      last = now;
+      if (s.started) a.send(s.stateMessage());
+    }
+
+    await until(() {
+      drive();
+      return s.slots.isNotEmpty;
+    }, seconds: 15);
+    expect(s.pickups.contains(null), isTrue, reason: 'olingan joy bo\'shaydi');
+    expect(b.session!.pickups.contains(null), isTrue);
+    // Raqib orqada: burgut va arqon nishonsiz sarflanmaydi.
+    final power = s.slots.first;
+    final needsTarget = power == Power.burgut || power == Power.arqon;
+    a.usePower(0);
+    a.usePower(9);
+    final till = sw.elapsedMilliseconds + 400;
+    await until(() {
+      drive();
+      return sw.elapsedMilliseconds > till;
+    });
+    expect(s.slots.contains(power), needsTarget || power == Power.usta);
+  });
+
+  test('host kuchlarni o\'chirsa, trassa bo\'sh bo\'ladi', () async {
+    await bothInLobby();
+    b.configure(powers: false);
+    a.configure(powers: false);
+    await until(() => !b.powers);
+    a.startRace();
+    await until(() => b.session != null);
+    await until(() {
+      b.session!.tick(0.01, const CarInput());
+      return b.session!.raceTime > 0.5;
+    });
+    expect(b.session!.pickups, isEmpty);
+  });
+
   test('xona: qo\'shilish, turli ranglar, faqat host sozlaydi', () async {
     await bothInLobby();
     expect(a.isHost, isTrue);
@@ -62,6 +111,25 @@ void main() {
     // Host chiqsa, boshqaruv ikkinchi o'yinchiga o'tadi.
     await a.leave();
     await until(() => b.isHost);
+  });
+
+  test('mashina tanlovi hammaga ko\'rinadi va poygaga o\'tadi', () async {
+    await bothInLobby();
+    CarKind seen(GameClient c, int id) =>
+        c.players.firstWhere((p) => p.id == id).kind;
+    b.chooseCar(CarKind.arxar);
+    await until(() => seen(a, b.myId) == CarKind.arxar);
+    a.send({'t': 'car', 'k': 'yoq-mashina'});
+    a.chooseCar(CarKind.qorgon);
+    await until(() => seen(b, a.myId) == CarKind.qorgon);
+    a.startRace();
+    await until(() => a.session != null && b.session != null);
+    expect(b.session!.car.kind, CarKind.arxar);
+    expect(b.session!.remotes[a.myId]!.info.kind, CarKind.qorgon);
+    // Poyga ketayotganda almashtirib bo'lmaydi.
+    b.chooseCar(CarKind.lochin);
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    expect(seen(a, b.myId), CarKind.arxar);
   });
 
   test('yo\'q xona xato qaytaradi', () async {
@@ -97,6 +165,44 @@ void main() {
     a.send(s.stateMessage());
     await Future<void>.delayed(const Duration(milliseconds: 200));
     expect((b.session!.remotes[a.myId]!.progress - before).abs(), lessThan(5));
+  });
+
+  test('jarga tushgan o\'yinchi yo\'lga qaytadi va server uni qabul qiladi',
+      () async {
+    await bothInLobby();
+    a.configure(track: 'qamchiq');
+    await until(() => b.track.id == 'qamchiq');
+    a.startRace();
+    await until(() => a.session != null && b.session != null);
+    final s = a.session!;
+    await until(() {
+      s.tick(0.01, const CarInput());
+      return s.raceTime > 0.1;
+    });
+    // Panjaradan ko'priksiz joygacha qonuniy tezlikda yetib bo'lmaydi, shuning
+    // uchun jar chekkasi o'rniga joyida tushish holati yuboriladi.
+    s.car.fall = Car.fallSeconds;
+    var sawFall = false;
+    final sw = Stopwatch()..start();
+    var last = 0;
+    await until(() {
+      final now = sw.elapsedMilliseconds;
+      s.tick((now - last) / 1000, const CarInput(throttle: 1));
+      last = now;
+      a.send(s.stateMessage());
+      final seen = b.session!.remotes[a.myId]!;
+      sawFall |= seen.fallen;
+      return sawFall && !seen.fallen && seen.progress > 100;
+    });
+    final seen = b.session!.remotes[a.myId]!;
+    expect((seen.progress - s.car.progress).abs(), lessThan(80));
+  });
+
+  test('boshqa versiyadagi ilova xonaga kirmaydi', () async {
+    final ws = await WebSocket.connect(addr.ws.toString());
+    ws.add('{"t":"create","name":"Eski","color":0}');
+    expect(await ws.first, contains('version'));
+    await ws.close();
   });
 
   test('kadr cho\'zilsa ham poyga soati orqada qolmaydi', () {

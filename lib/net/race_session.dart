@@ -1,15 +1,18 @@
 import 'dart:math' as math;
 
+import '../core/arena.dart';
 import '../core/car.dart';
 import '../core/track.dart';
 
 class PlayerInfo {
-  const PlayerInfo(this.id, this.name, this.color, this.bot);
+  const PlayerInfo(this.id, this.name, this.color, this.bot,
+      [this.kind = CarKind.karvon]);
 
   final int id;
   final String name;
   final int color;
   final bool bot;
+  final CarKind kind;
 }
 
 /// Boshqa o'yinchining mashinasi. Tarmoqdan kelgan oxirgi holat tezlik bo'yicha
@@ -20,12 +23,28 @@ class RemoteCar {
   final PlayerInfo info;
   double x = 0, y = 0, angle = 0, vx = 0, vy = 0;
   double progress = 0;
-  bool nitroOn = false, sliding = false;
+  bool nitroOn = false, sliding = false, airborne = false, fallen = false;
   int? finishMs;
 
-  double _tx = 0, _ty = 0, _ta = 0, _age = 0;
+  /// Balandlik, burun qiyaligi va yo'ldan ko'tarilganlik.
+  double z = 0, slope = 0, clearance = 0;
 
-  void place(double px, double py, double a) {
+  /// Jang holati: serverdan keladi.
+  double health = Arena.fullHealth;
+  bool shield = false, wind = false, stunned = false;
+
+  double _tx = 0, _ty = 0, _ta = 0, _tz = 0, _vz = 0, _age = 0;
+
+  void placeOnGrid(Track track, int slot) {
+    final (s, lat) = Track.gridSlot(slot);
+    final (px, py) = track.pointAt(s, lat);
+    progress = s;
+    z = _tz = track.heightAt(s);
+    slope = track.slopeAt(s);
+    _place(px, py, track.angleAt(s));
+  }
+
+  void _place(double px, double py, double a) {
     x = _tx = px;
     y = _ty = py;
     angle = _ta = a;
@@ -41,13 +60,21 @@ class RemoteCar {
     final flags = c[6] as int;
     nitroOn = flags & 1 != 0;
     sliding = flags & 2 != 0;
+    airborne = flags & 4 != 0;
+    fallen = flags & 8 != 0;
+    shield = flags & 16 != 0;
+    wind = flags & 32 != 0;
+    stunned = flags & 64 != 0;
+    health = d(12);
     progress = d(7);
     final f = c[8] as int;
     finishMs = f < 0 ? null : f;
     _age = d(9) / 1000;
+    _tz = d(10);
+    _vz = d(11);
   }
 
-  void tick(double dt) {
+  void tick(double dt, Track track) {
     _age += dt;
     // Aloqa uzilsa mashina cheksiz uchib ketmasin.
     final ahead = math.min(_age, 0.3);
@@ -66,6 +93,28 @@ class RemoteCar {
       y += ey * k;
     }
     angle = wrapAngle(angle + wrapAngle(_ta - angle) * (1 - math.exp(-14 * dt)));
+    if (track.hilly) _tickHeight(dt, track, ahead);
+  }
+
+  void _tickHeight(double dt, Track track, double ahead) {
+    final pos = track.locate(x, y, progress);
+    final ground = track.heightAt(pos.s);
+    if (!airborne && !fallen) {
+      // Yerda: balandlik yo'lning o'zidan olinadi, g'ildirak cho'kmaydi.
+      final k = clearance > 0 ? 1 - math.exp(-20 * dt) : 1.0;
+      z += (ground - z) * k;
+      clearance = z - ground > 1 ? z - ground : 0;
+      final want = track.slopeAt(pos.s) * math.cos(angle - pos.angle);
+      slope += (want - slope) * (1 - math.exp(-14 * dt));
+      return;
+    }
+    final fly = _tz + _vz * ahead - Car.gravity * ahead * ahead / 2;
+    z += (fly - z) * (1 - math.exp(-25 * dt));
+    if (!fallen) z = math.max(z, track.isVoid(pos.s) ? z : ground);
+    clearance = fallen ? 0 : math.max(0, z - ground);
+    final want =
+        (_vz / math.max(200, math.sqrt(vx * vx + vy * vy))).clamp(-1.2, 1.2);
+    slope += (want - slope) * (1 - math.exp(-10 * dt));
   }
 }
 
@@ -77,17 +126,14 @@ class RaceSession {
     required this.me,
     required List<PlayerInfo> grid,
     required int startInMs,
-  }) : raceTime = -startInMs / 1000 {
+  })  : raceTime = -startInMs / 1000,
+        car = Car(me.kind) {
     for (var i = 0; i < grid.length; i++) {
       if (grid[i].id == me.id) {
         car.placeOnGrid(track, i);
         continue;
       }
-      final (s, lat) = Track.gridSlot(i);
-      final (px, py) = track.pointAt(s, lat);
-      remotes[grid[i].id] = RemoteCar(grid[i])
-        ..place(px, py, track.angleAt(s))
-        ..progress = s;
+      remotes[grid[i].id] = RemoteCar(grid[i])..placeOnGrid(track, i);
     }
   }
 
@@ -96,7 +142,7 @@ class RaceSession {
   final Track track;
   final int laps;
   final PlayerInfo me;
-  final Car car = Car();
+  final Car car;
   final Map<int, RemoteCar> remotes = {};
 
   /// Startdan beri o'tgan vaqt, sekund (manfiy — sanoq ketmoqda).
@@ -112,6 +158,78 @@ class RaceSession {
   /// To'qnashuv zarbasi — ekran silkinishi uchun, vaqt bilan so'nadi.
   double shake = 0;
 
+  /// Mening jang holatim.
+  double health = Arena.fullHealth;
+  bool shield = false;
+  List<Power> slots = const [];
+
+  /// Trassadagi kuchlar (`null` — olingan) va uchayotgan narsalar.
+  List<Power?> pickups = const [];
+  List<Hazard> hazards = const [];
+
+  /// Ekrandagi oxirgi jang xabari.
+  String notice = '';
+  bool noticeGood = true;
+  double noticeAt = -100;
+
+  /// Menga qarab uchayotgan burgutgacha masofa.
+  double? get eagleGap {
+    double? best;
+    for (final h in hazards) {
+      if (h.power != Power.burgut || h.target != me.id) continue;
+      final d = wrapDistance(car.progress - h.s, track.length);
+      if (best == null || d < best) best = d;
+    }
+    return best;
+  }
+
+  void _say(String text, {required bool good}) {
+    notice = text;
+    noticeGood = good;
+    noticeAt = raceTime;
+  }
+
+  String _name(Object? id) => remotes[id]?.info.name ?? 'Raqib';
+
+  void onEvent(Map<String, dynamic> m) {
+    final type = m['k'] as String, by = m['by'];
+    if (m['id'] == me.id) {
+      if (!finished) car.applyEffect(type, (m['s'] as num).toDouble());
+      switch (type) {
+        case 'hit':
+          shake = 1;
+          _say('${_name(by)} sizga tekkizdi', good: false);
+        case 'wreck':
+          shake = 1;
+          _say('Mashina ishdan chiqdi', good: false);
+        case 'drag':
+          _say('${_name(by)} arqon tashladi', good: false);
+        case 'block':
+          _say('Gumbaz saqlab qoldi', good: true);
+        case 'reflect':
+          _say('Zarba qaytarildi!', good: true);
+        case 'dodge':
+          _say('Burgut adashdi!', good: true);
+      }
+    } else if (by == me.id) {
+      final who = _name(m['id']);
+      switch (type) {
+        case 'hit':
+          _say('$who: tegdi', good: true);
+        case 'wreck':
+          _say('$who ishdan chiqdi', good: true);
+        case 'drag':
+          _say('$who arqonga ilindi', good: true);
+        case 'block':
+          _say('$who himoyalandi', good: false);
+        case 'reflect':
+          _say('Burgut sizga qaytdi!', good: false);
+        case 'dodge':
+          _say('$who qochib qoldi', good: false);
+      }
+    }
+  }
+
   double _acc = 0;
   final _autopilot = BotDriver(skill: 0.9, lane: 0);
 
@@ -121,6 +239,8 @@ class RaceSession {
   bool get wrongWay =>
       started &&
       !finished &&
+      !car.airborne &&
+      !car.fallen &&
       car.speed > 80 &&
       math.cos(math.atan2(car.vy, car.vx) - track.angleAt(car.progress)) < -0.3;
 
@@ -143,9 +263,26 @@ class RaceSession {
       if (id == me.id) {
         final f = c[8] as int;
         finishMs = f < 0 ? null : f;
+        shield = (c[6] as int) & 16 != 0;
+        health = (c[12] as num).toDouble();
+        slots = [for (final p in c[13] as List) Power.values[p as int]];
       } else {
         remotes[id]?.onSnapshot(c as List);
       }
+    }
+    if (m['p'] case final List<dynamic> p) {
+      pickups = [
+        for (final k in p) (k as int) < 0 ? null : Power.values[k],
+      ];
+    }
+    if (m['h'] case final List<dynamic> list) {
+      hazards = [
+        for (final h in list)
+          Hazard(h[0] as int, Power.values[h[1] as int], h[2] as int, 0,
+              target: h[3] as int,
+              s: (h[4] as num).toDouble(),
+              lateral: (h[5] as num).toDouble()),
+      ];
     }
   }
 
@@ -157,7 +294,18 @@ class RaceSession {
     shake *= math.exp(-7 * dt);
     if (!started) return;
     for (final r in remotes.values) {
-      r.tick(dt);
+      r.tick(dt, track);
+    }
+    for (final h in hazards) {
+      // Snapshotlar orasida burgut silliq uchadi.
+      if (h.power == Power.burgut) {
+        final to = h.target == me.id ? car.progress : remotes[h.target]?.progress;
+        final gap = to == null ? 0.0 : wrapDistance(to - h.s, track.length);
+        h.s += math.min(Arena.eagleSpeed * dt, math.max(0, gap));
+      } else if (Arena.inStorm(track, h, me.id, car.progress) &&
+          !finished) {
+        car.dust = 0.25;
+      }
     }
     _acc += dt;
     while (_acc >= _dt) {
@@ -167,8 +315,11 @@ class RaceSession {
           finished ? _autopilot.drive(car, track, maxSpeed: 320) : input,
           _dt);
       if (car.wallHit > 60) shake = math.max(shake, car.wallHit / 400);
+      if (car.landHit > 90) shake = math.max(shake, car.landHit / 420);
       for (final r in remotes.values) {
-        final hit = car.collide(r.x, r.y, r.vx, r.vy);
+        if (r.fallen) continue;
+        final hit = car.collide(
+            r.x, r.y, r.vx, r.vy, r.z, r.info.kind.mass);
         if (hit > 40) shake = math.max(shake, hit / 350);
       }
     }
@@ -191,6 +342,10 @@ class RaceSession {
       'a': (car.angle * 1000).round() / 1000,
       'vx': r(car.vx),
       'vy': r(car.vy),
+      'z': r(car.z),
+      'vz': r(car.vz),
+      'j': car.airborne,
+      'f': car.fallen,
       'n': car.nitroOn,
       'd': car.sliding,
     };

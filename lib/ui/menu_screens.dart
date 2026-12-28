@@ -9,6 +9,7 @@ import '../core/car.dart';
 import '../core/track.dart';
 import '../net/discovery.dart';
 import '../net/game_client.dart';
+import 'scene3d/race_view_3d.dart';
 import 'theme.dart';
 import 'track_art.dart';
 
@@ -17,11 +18,13 @@ class Profile extends ChangeNotifier {
   Profile(this._prefs)
       : name = _prefs.getString('name') ?? '',
         color = (_prefs.getInt('color') ?? 0) % carColors.length,
+        kind = CarKind.byName(_prefs.getString('car')),
         server = _prefs.getString('server') ?? '';
 
   final SharedPreferences _prefs;
   String name, server;
   int color;
+  CarKind kind;
 
   String get displayName => name.trim().isEmpty ? "O'yinchi" : name.trim();
 
@@ -33,6 +36,12 @@ class Profile extends ChangeNotifier {
   void setServer(String v) {
     server = v;
     unawaited(_prefs.setString('server', v));
+  }
+
+  void setKind(CarKind v) {
+    kind = v;
+    unawaited(_prefs.setString('car', v.name));
+    notifyListeners();
   }
 
   void setColor(int v) {
@@ -57,11 +66,18 @@ class _TwoPane extends StatelessWidget {
         minimum: const EdgeInsets.all(20),
         child: LayoutBuilder(builder: (context, box) {
           if (box.maxWidth < 620) {
-            return ListView(children: [
-              left,
-              if (footer != null) ...[const SizedBox(height: 14), footer!],
-              const SizedBox(height: 24),
-              SizedBox(height: 320, child: right),
+            return Column(children: [
+              Expanded(
+                child: ListView(children: [
+                  left,
+                  const SizedBox(height: 24),
+                  SizedBox(height: 320, child: right),
+                ]),
+              ),
+              if (footer != null) ...[
+                const SizedBox(height: 14),
+                SizedBox(width: double.infinity, child: footer!),
+              ],
             ]);
           }
           return Center(
@@ -162,7 +178,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ]),
             SizedBox(height: compact ? 12 : 18),
             FilledButton(
-              onPressed: () => c.hostLan(p.displayName, p.color),
+              onPressed: () => c.hostLan(p.displayName, p.color, p.kind),
               child: const Text("Do'stlar uchun o'yin ochish"),
             ),
             const SizedBox(height: 10),
@@ -173,12 +189,12 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const SizedBox(height: 10),
             OutlinedButton(
-              onPressed: () => c.playSolo(p.displayName, p.color),
+              onPressed: () => c.playSolo(p.displayName, p.color, p.kind),
               child: const Text('Botlar bilan mashq'),
             ),
           ],
         ),
-        right: TrackPreview(track: Track.all.first, color: p.color),
+        right: CarPreview(color: p.color, kind: p.kind),
       ),
     );
   }
@@ -220,102 +236,107 @@ class _ColorDot extends StatelessWidget {
   }
 }
 
-/// Trassa bo'ylab o'zi yurib turadigan mashina bilan jonli ko'rinish.
-class TrackPreview extends StatefulWidget {
-  const TrackPreview({super.key, required this.track, required this.color});
-  final Track track;
+/// Tanlangan mashina 3D supada aylanadi; burchagida trassa xaritasi.
+class CarPreview extends StatefulWidget {
+  const CarPreview(
+      {super.key, required this.color, required this.kind, this.track});
   final int color;
+  final CarKind kind;
+  final Track? track;
 
   @override
-  State<TrackPreview> createState() => _TrackPreviewState();
+  State<CarPreview> createState() => _CarPreviewState();
 }
 
-class _TrackPreviewState extends State<TrackPreview>
+class _CarPreviewState extends State<CarPreview>
     with SingleTickerProviderStateMixin {
-  final _car = Car();
-  final _bot = BotDriver(skill: 0.95, lane: 0);
   final _repaint = ValueNotifier(0);
   late final Ticker _ticker;
   Duration _last = Duration.zero;
-  double _acc = 0;
+  double _dt = 0;
+  CarShowroom? _room;
 
   @override
   void initState() {
     super.initState();
-    _car.placeAt(widget.track, 0, 0);
     _ticker = createTicker((now) {
-      _acc += ((now - _last).inMicroseconds / 1e6).clamp(0.0, 0.1);
+      _dt = ((now - _last).inMicroseconds / 1e6).clamp(0.0, 0.1);
       _last = now;
-      while (_acc > 1 / 60) {
-        _acc -= 1 / 60;
-        _car.step(widget.track, _bot.drive(_car, widget.track), 1 / 60);
-      }
       _repaint.value++;
-    })
-      ..start();
+    });
+    unawaited(_open());
+  }
+
+  Future<void> _open() async {
+    final room =
+        await CarShowroom.create(carColors[widget.color], widget.kind);
+    if (room == null) return;
+    if (!mounted) return room.dispose();
+    room.show(carColors[widget.color], widget.kind);
+    setState(() => _room = room);
+    unawaited(_ticker.start());
   }
 
   @override
-  void didUpdateWidget(TrackPreview old) {
+  void didUpdateWidget(CarPreview old) {
     super.didUpdateWidget(old);
-    if (old.track != widget.track) _car.placeAt(widget.track, 0, 0);
+    _room?.show(carColors[widget.color], widget.kind);
   }
 
   @override
   void dispose() {
     _ticker.dispose();
     _repaint.dispose();
+    _room?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return RepaintBoundary(
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(16),
-        child: CustomPaint(
-          size: Size.infinite,
-          painter: _PreviewPainter(
-              widget.track, _car, carColors[widget.color], _repaint),
-        ),
+    final room = _room, track = widget.track;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(16),
+      child: DecoratedBox(
+        decoration: const BoxDecoration(
+            gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Palette.cobaltLight, Palette.night])),
+        child: Stack(fit: StackFit.expand, children: [
+          if (room != null)
+            RepaintBoundary(
+              child: CustomPaint(
+                  painter: _RoomPainter(room, () => _dt,
+                      MediaQuery.devicePixelRatioOf(context), _repaint)),
+            ),
+          if (track != null)
+            Positioned(
+              left: 14,
+              top: 12,
+              width: 170,
+              height: 110,
+              child: CustomPaint(painter: MiniMapPainter(track, line: 4)),
+            ),
+        ]),
       ),
     );
   }
 }
 
-class _PreviewPainter extends CustomPainter {
-  _PreviewPainter(this.track, this.car, this.color, Listenable repaint)
+class _RoomPainter extends CustomPainter {
+  _RoomPainter(this.room, this.dt, this.pixelRatio, Listenable repaint)
       : super(repaint: repaint);
-  final Track track;
-  final Car car;
-  final Color color;
+  final CarShowroom room;
+  final double Function() dt;
+  final double pixelRatio;
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
-    final art = TrackArt.of(track);
-    final b = art.bounds.inflate(260);
-    final sx = size.width / b.width, sy = size.height / b.height;
-    final k = sx < sy ? sx : sy;
-    final view = Rect.fromCenter(
-        center: b.center, width: size.width / k, height: size.height / k);
-    canvas
-      ..translate(size.width / 2, size.height / 2)
-      ..scale(k)
-      ..translate(-b.center.dx, -b.center.dy);
-    art
-      ..paintGround(canvas, view)
-      ..paintDecor(canvas, view);
-    canvas
-      ..translate(car.x, car.y)
-      ..rotate(car.angle)
-      ..scale(2.6);
-    paintCar(canvas, color, nitro: car.nitroOn, flicker: 0.5);
+    if (!size.isEmpty) room.paint(canvas, size, dt(), pixelRatio);
   }
 
   @override
-  bool shouldRepaint(_PreviewPainter old) =>
-      old.track != track || old.color != color;
+  bool shouldRepaint(_RoomPainter old) => old.room != room;
 }
 
 class JoinScreen extends StatefulWidget {
@@ -380,7 +401,11 @@ class _JoinScreenState extends State<JoinScreen> {
   void _join(ServerAddress server, String? code) {
     Navigator.of(context).pop();
     unawaited(widget.client.joinServer(
-        server, code, widget.profile.displayName, widget.profile.color));
+        server,
+        code,
+        widget.profile.displayName,
+        widget.profile.color,
+        widget.profile.kind));
   }
 
   @override
@@ -514,8 +539,9 @@ class _RoomTile extends StatelessWidget {
 }
 
 class LobbyScreen extends StatelessWidget {
-  const LobbyScreen({super.key, required this.client});
+  const LobbyScreen({super.key, required this.client, required this.profile});
   final GameClient client;
+  final Profile profile;
 
   @override
   Widget build(BuildContext context) {
@@ -540,6 +566,15 @@ class LobbyScreen extends StatelessWidget {
           ]),
           if (c.mode == GameMode.host) _HostAddress(c),
           const SizedBox(height: 12),
+          _CarPicker(
+            selected: me?.kind ?? profile.kind,
+            color: carColors[me?.color ?? profile.color],
+            onChanged: (k) {
+              profile.setKind(k);
+              c.chooseCar(k);
+            },
+          ),
+          const SizedBox(height: 14),
           if (c.isHost) ..._settings(c) else _summary(c),
           const SizedBox(height: 14),
           for (final p in c.players)
@@ -549,7 +584,8 @@ class LobbyScreen extends StatelessWidget {
                 SizedBox(
                     width: 48,
                     height: 26,
-                    child: CustomPaint(painter: _CarIcon(carColors[p.color]))),
+                    child: CustomPaint(
+                        painter: _CarIcon(carColors[p.color], p.kind))),
                 const SizedBox(width: 12),
                 Flexible(
                   child: Text(p.name,
@@ -572,12 +608,16 @@ class LobbyScreen extends StatelessWidget {
           ? FilledButton(
               onPressed: c.startRace, child: const Text('Poygani boshlash'))
           : const _Note('Host poygani boshlashini kuting', busy: true),
-      right: TrackPreview(track: c.track, color: me?.color ?? 0),
+      right: CarPreview(
+          track: c.track,
+          color: me?.color ?? 0,
+          kind: me?.kind ?? profile.kind),
     );
   }
 
   Widget _summary(GameClient c) => Text(
-      '${c.track.name}, ${c.laps} aylana',
+      '${c.track.name}, ${c.laps} aylana, '
+      "${c.powers ? 'kuchlar bilan' : 'kuchlarsiz'}",
       style: const TextStyle(fontSize: 17, color: Palette.sandDim));
 
   List<Widget> _settings(GameClient c) => [
@@ -593,8 +633,118 @@ class LobbyScreen extends StatelessWidget {
         Wrap(spacing: 24, children: [
           _Stepper('Aylana', c.laps, 1, 10, (v) => c.configure(laps: v)),
           _Stepper('Botlar', c.bots, 0, 7, (v) => c.configure(bots: v)),
+          Row(mainAxisSize: MainAxisSize.min, children: [
+            const Text('Kuchlar'),
+            const SizedBox(width: 8),
+            Switch(
+                value: c.powers,
+                onChanged: (v) => c.configure(powers: v)),
+          ]),
         ]),
       ];
+}
+
+/// Mashina tanlash: to'rtta kartochka va tanlanganining ko'rsatkichlari.
+class _CarPicker extends StatelessWidget {
+  const _CarPicker(
+      {required this.selected, required this.color, required this.onChanged});
+  final CarKind selected;
+  final Color color;
+  final ValueChanged<CarKind> onChanged;
+
+  /// Ko'rsatkichlar fizikadagi sonlardan olinadi, qo'lda yozilmaydi.
+  static List<(String, double)> _stats(CarKind k) {
+    double part(double Function(CarKind) of) {
+      final all = CarKind.values.map(of).toList()..sort();
+      return 0.25 + 0.75 * (of(k) - all.first) / (all.last - all.first);
+    }
+
+    return [
+      ('Tezlik', part((k) => k.maxSpeed)),
+      ('Tezlanish', part((k) => k.accel)),
+      ('Burilish', part((k) => k.turn * k.grip)),
+      ("Yo'lsizlik", part((k) => k.offroad)),
+      ("Og'irlik", part((k) => k.mass)),
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Row(children: [
+        for (final k in CarKind.values)
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 3),
+              child: Semantics(
+                button: true,
+                selected: k == selected,
+                label: 'Mashina: ${k.title}',
+                excludeSemantics: true,
+                child: InkWell(
+                  onTap: () => onChanged(k),
+                  borderRadius: BorderRadius.circular(10),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    decoration: BoxDecoration(
+                      color:
+                          k == selected ? Palette.cobaltLight : Palette.cobalt,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                          width: 2,
+                          color: k == selected
+                              ? Palette.saffron
+                              : Colors.transparent),
+                    ),
+                    child: Column(children: [
+                      SizedBox(
+                          width: 58,
+                          height: 32,
+                          child: CustomPaint(painter: _CarIcon(color, k))),
+                      const SizedBox(height: 4),
+                      Text(k.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 14, fontWeight: FontWeight.w700)),
+                    ]),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ]),
+      const SizedBox(height: 8),
+      Text(selected.about,
+          style: const TextStyle(fontSize: 14, color: Palette.sandDim)),
+      const SizedBox(height: 6),
+      Row(children: [
+        for (final (label, value) in _stats(selected))
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 3),
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11.5)),
+                    const SizedBox(height: 3),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(3),
+                      child: LinearProgressIndicator(
+                          value: value,
+                          minHeight: 6,
+                          color: Palette.turquoise,
+                          backgroundColor: Palette.cobalt),
+                    ),
+                  ]),
+            ),
+          ),
+      ]),
+    ]);
+  }
 }
 
 class _HostAddress extends StatelessWidget {
@@ -667,19 +817,21 @@ class _Stepper extends StatelessWidget {
 }
 
 class _CarIcon extends CustomPainter {
-  const _CarIcon(this.color);
+  const _CarIcon(this.color, this.kind);
   final Color color;
+  final CarKind kind;
 
   @override
   void paint(Canvas canvas, Size size) {
     canvas
       ..translate(size.width / 2, size.height / 2)
       ..scale(size.width / 58);
-    paintCar(canvas, color);
+    paintCar(canvas, color, kind: kind);
   }
 
   @override
-  bool shouldRepaint(_CarIcon old) => old.color != color;
+  bool shouldRepaint(_CarIcon old) =>
+      old.color != color || old.kind != kind;
 }
 
 class ResultsScreen extends StatelessWidget {
@@ -738,7 +890,8 @@ class ResultsScreen extends StatelessWidget {
                 SizedBox(
                     width: 44,
                     height: 24,
-                    child: CustomPaint(painter: _CarIcon(carColors[r.color]))),
+                    child: CustomPaint(
+                        painter: _CarIcon(carColors[r.color], r.kind))),
                 const SizedBox(width: 12),
                 Expanded(
                     child: Text(r.name,
