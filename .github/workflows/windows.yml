@@ -26,6 +26,19 @@ jobs:
       - name: Build
         shell: cmd
         run: build_windows.bat
+      - name: Ishga tushirib tekshirish
+        shell: pwsh
+        run: |
+          $dir = "build/Poyga-Windows"
+          foreach ($f in "poyga.exe","flutter_windows.dll","data/app.so","msvcp140.dll","vcruntime140.dll","vcruntime140_1.dll") {
+            if (-not (Test-Path "$dir/$f")) { Write-Host "::error::$f yo'q"; exit 1 }
+          }
+          $p = Start-Process "$dir/poyga.exe" -WorkingDirectory $dir -PassThru
+          Start-Sleep -Seconds 20
+          $p.Refresh()
+          if ($p.HasExited) { Write-Host "::error::poyga.exe yopilib qoldi, kod $($p.ExitCode)"; exit 1 }
+          Write-Host "::notice::poyga.exe 20 soniya ishladi, oyna: '$($p.MainWindowTitle)', javob beradi: $($p.Responding), xotira: $([int]($p.WorkingSet64/1MB)) MB"
+          Stop-Process -Id $p.Id
       - uses: actions/upload-artifact@v4
         with:
           name: Poyga-Windows
