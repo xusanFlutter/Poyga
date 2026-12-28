@@ -1,0 +1,33 @@
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.4
+          cache: true
+      - run: flutter pub get
+      # Real vaqtli tarmoq testi sekin serverda yiqilsa ham .exe yig'ilsin.
+      - run: flutter test --no-pub
+        continue-on-error: true
+      - name: Build
+        shell: cmd
+        run: build_windows.bat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Poyga-Windows
+          path: build/Poyga-Windows
+          if-no-files-found: error

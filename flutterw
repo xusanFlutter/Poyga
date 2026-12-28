@@ -1,0 +1,8 @@
+#!/bin/sh
+# Shu loyiha uchun Flutter 3.50.4. Tizimdagi asosiy `flutter` ga tegmaydi.
+SDK="${POYGA_FLUTTER:-$HOME/FlutterSDK/flutter-3-50-4}"
+if [ ! -x "$SDK/bin/flutter" ]; then
+  echo "Flutter topilmadi: $SDK (POYGA_FLUTTER orqali yo'lni bering)" >&2
+  exit 1
+fi
+exec "$SDK/bin/flutter" "$@"

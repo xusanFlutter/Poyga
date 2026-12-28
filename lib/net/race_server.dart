@@ -1,0 +1,499 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+
+import '../core/car.dart';
+import '../core/track.dart';
+
+/// Poyga serveri. Ilova ichida (Wi-Fi host yoki yakka o'yin) ham, alohida
+/// `dart run bin/server.dart` sifatida ham ishlaydi.
+///
+/// Har bir o'yinchi o'z mashinasini o'zi hisoblaydi (boshqaruv kechikmasin
+/// uchun), server esa xonalar, start, aylanalar, natijalar va botlarni
+/// boshqaradi hamda "teleport" holatlarini rad etadi.
+class RaceServer {
+  RaceServer._(this._http);
+
+  static const defaultPort = 4040;
+  static const maxPlayers = 8;
+  static const maxRooms = 200;
+  static const colorCount = 8;
+
+  final HttpServer _http;
+  final Map<String, Room> _rooms = {};
+  final _random = math.Random();
+
+  int get port => _http.port;
+
+  /// [port] band bo'lsa, keyingi bir nechta portni ham sinab ko'radi.
+  static Future<RaceServer> start({
+    InternetAddress? address,
+    int port = defaultPort,
+    int attempts = 1,
+  }) async {
+    for (var i = 0; ; i++) {
+      try {
+        final http = await HttpServer.bind(
+            address ?? InternetAddress.anyIPv4, port == 0 ? 0 : port + i);
+        final server = RaceServer._(http);
+        http.listen(server._handle, onError: (_) {});
+        return server;
+      } on SocketException {
+        if (i + 1 >= attempts) rethrow;
+      }
+    }
+  }
+
+  Future<void> close() async {
+    for (final room in _rooms.values.toList()) {
+      room.dispose();
+    }
+    _rooms.clear();
+    await _http.close(force: true);
+  }
+
+  Future<void> _handle(HttpRequest req) async {
+    try {
+      if (req.uri.path == '/ws' && WebSocketTransformer.isUpgradeRequest(req)) {
+        final ws = await WebSocketTransformer.upgrade(req,
+            compression: CompressionOptions.compressionOff);
+        ws.pingInterval = const Duration(seconds: 4);
+        _Connection(this, ws);
+        return;
+      }
+      if (req.uri.path == '/info') {
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({
+          'app': 'poyga',
+          'rooms': [
+            for (final r in _rooms.values)
+              if (r.humans.isNotEmpty)
+                {
+                  'code': r.code,
+                  'host': r.host?.name ?? '',
+                  'track': r.track.id,
+                  'players': r.humans.length,
+                  'open': r.canJoin,
+                },
+          ],
+        }));
+      } else {
+        req.response.statusCode = HttpStatus.notFound;
+      }
+      await req.response.close();
+    } catch (_) {
+      // Uzilgan ulanish: serverni to'xtatmaymiz.
+    }
+  }
+
+  Room? _createRoom() {
+    if (_rooms.length >= maxRooms) return null;
+    const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+    String code;
+    do {
+      code = List.generate(4, (_) => letters[_random.nextInt(letters.length)])
+          .join();
+    } while (_rooms.containsKey(code));
+    return _rooms[code] = Room(code, () => _rooms.remove(code));
+  }
+}
+
+class _Connection {
+  _Connection(this.server, this.ws) {
+    ws.listen(_onData, onDone: _leave, onError: (_) => _leave());
+  }
+
+  final RaceServer server;
+  final WebSocket ws;
+  Room? room;
+  Racer? racer;
+
+  void send(Map<String, dynamic> msg) {
+    if (ws.readyState == WebSocket.open) ws.add(jsonEncode(msg));
+  }
+
+  void _leave() {
+    final r = racer;
+    racer = null;
+    if (r != null) room?.remove(r);
+    room = null;
+  }
+
+  void _onData(dynamic data) {
+    if (data is! String || data.length > 2000) return;
+    try {
+      _onMessage(jsonDecode(data) as Map<String, dynamic>);
+    } catch (_) {
+      // Noto'g'ri xabar — e'tiborsiz qoldiramiz.
+    }
+  }
+
+  void _onMessage(Map<String, dynamic> m) {
+    final type = m['t'];
+    final me = racer, r = room;
+    if (type == 'create' || type == 'join') {
+      if (me != null) return;
+      final name = _cleanName(m['name'] as String);
+      final color = m['color'] as int;
+      final Room? target;
+      if (type == 'create') {
+        target = server._createRoom();
+        if (target == null) return send({'t': 'error', 'code': 'full'});
+      } else {
+        target = server._rooms[(m['room'] as String).toUpperCase()];
+        if (target == null) return send({'t': 'error', 'code': 'noroom'});
+        if (target.phase != RoomPhase.lobby) {
+          return send({'t': 'error', 'code': 'racing'});
+        }
+        if (!target.canJoin) return send({'t': 'error', 'code': 'full'});
+      }
+      room = target;
+      racer = target.add(name, color, send);
+      return;
+    }
+    if (me == null || r == null) return;
+    switch (type) {
+      case 'state':
+        r.onState(me, m);
+      case 'config' when r.host == me:
+        r.configure(m);
+      case 'start' when r.host == me:
+        r.start();
+      case 'lobby' when r.host == me:
+        r.backToLobby();
+    }
+  }
+
+  static String _cleanName(String raw) {
+    final s = raw.replaceAll(RegExp(r'[\x00-\x1f]'), '').trim();
+    if (s.isEmpty) return "O'yinchi";
+    return String.fromCharCodes(s.runes.take(14));
+  }
+}
+
+enum RoomPhase { lobby, countdown, racing, results }
+
+class Racer {
+  Racer(this.id, this.name, this.color, {this.send, this.bot});
+
+  final int id;
+  final String name;
+  int color;
+  final void Function(Map<String, dynamic>)? send;
+  final BotDriver? bot;
+
+  final Car car = Car();
+  int lastStateMs = 0;
+  int? finishMs;
+  int lapStartMs = 0;
+  int lapsDone = 0;
+  int? bestLapMs;
+
+  bool get isBot => bot != null;
+
+  void reset(Track track, int slot) {
+    car.placeOnGrid(track, slot);
+    lastStateMs = 0;
+    finishMs = bestLapMs = null;
+    lapStartMs = lapsDone = 0;
+  }
+}
+
+class Room {
+  Room(this.code, this._onEmpty);
+
+  static const countdownMs = 4000;
+  static const finishTimeoutMs = 45000;
+  static const raceLimitMs = 10 * 60 * 1000;
+
+  final String code;
+  final void Function() _onEmpty;
+
+  RoomPhase phase = RoomPhase.lobby;
+  Track track = Track.all.first;
+  int laps = 3;
+  int botCount = 3;
+
+  final List<Racer> humans = [];
+  final List<Racer> _bots = [];
+  List<Racer> _grid = [];
+  int _nextId = 1;
+  Timer? _timer;
+  final _clock = Stopwatch();
+  int _simMs = 0;
+  int? _endAtMs;
+  final _random = math.Random();
+
+  Racer? get host => humans.isEmpty ? null : humans.first;
+  bool get canJoin =>
+      phase == RoomPhase.lobby && humans.length < RaceServer.maxPlayers;
+
+  /// Start chirog'idan beri o'tgan vaqt (manfiy — hali start berilmagan).
+  int get _raceMs => _clock.elapsedMilliseconds - countdownMs;
+
+  Racer add(
+      String name, int color, void Function(Map<String, dynamic>) send) {
+    final racer = Racer(_nextId++, name, _freeColor(color), send: send);
+    humans.add(racer);
+    _syncBots();
+    _sendRoom();
+    return racer;
+  }
+
+  void remove(Racer r) {
+    humans.remove(r);
+    _grid.remove(r);
+    if (humans.isEmpty) {
+      dispose();
+      _onEmpty();
+      return;
+    }
+    if (phase == RoomPhase.lobby) _syncBots();
+    _sendRoom();
+  }
+
+  void dispose() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  int _freeColor(int wanted) {
+    final used = {for (final h in humans) h.color};
+    for (var i = 0; i < RaceServer.colorCount; i++) {
+      final c = (wanted + i) % RaceServer.colorCount;
+      if (!used.contains(c)) return c;
+    }
+    return wanted % RaceServer.colorCount;
+  }
+
+  static const _botNames = [
+    'Alpomish', 'Barchin', 'Temur', 'Zebo', 'Jasur', 'Lola', 'Botir', //
+  ];
+
+  /// Botlar soni sozlamaga va bo'sh joylarga mos bo'lsin.
+  void _syncBots() {
+    final want = math.min(botCount, RaceServer.maxPlayers - humans.length);
+    while (_bots.length > want) {
+      _bots.removeLast();
+    }
+    while (_bots.length < want) {
+      final i = _bots.length;
+      _bots.add(Racer(_nextId++, _botNames[i], 0,
+          bot: BotDriver(
+            skill: 0.74 + 0.03 * i + _random.nextDouble() * 0.02,
+            lane: const [0.0, -30.0, 30.0, -15.0, 15.0, -40.0, 40.0][i],
+          )));
+    }
+    final used = {for (final h in humans) h.color};
+    var c = 0;
+    for (final b in _bots) {
+      while (used.contains(c)) {
+        c++;
+      }
+      b.color = c % RaceServer.colorCount;
+      used.add(c);
+    }
+  }
+
+  void configure(Map<String, dynamic> m) {
+    if (phase != RoomPhase.lobby) return;
+    if (m['track'] case final String id) track = Track.byId(id);
+    if (m['laps'] case final int n) laps = n.clamp(1, 10);
+    if (m['bots'] case final int n) {
+      botCount = n.clamp(0, RaceServer.maxPlayers - 1);
+    }
+    _syncBots();
+    _sendRoom();
+  }
+
+  void start() {
+    if (phase != RoomPhase.lobby) return;
+    // Botlar oldinda turadi — o'yinchilar quvib o'tadi.
+    _grid = [..._bots, ...humans];
+    for (var i = 0; i < _grid.length; i++) {
+      _grid[i].reset(track, i);
+    }
+    phase = RoomPhase.countdown;
+    _simMs = 0;
+    _endAtMs = null;
+    _clock
+      ..reset()
+      ..start();
+    _sendRoom();
+    _broadcast({
+      't': 'start',
+      'in': countdownMs,
+      'grid': [for (final r in _grid) r.id],
+    });
+    _timer?.cancel();
+    _timer = Timer.periodic(const Duration(milliseconds: 33), (_) => _tick());
+  }
+
+  void backToLobby() {
+    if (phase != RoomPhase.results) return;
+    phase = RoomPhase.lobby;
+    _syncBots();
+    _sendRoom();
+  }
+
+  void onState(Racer r, Map<String, dynamic> m) {
+    if (phase != RoomPhase.racing || !_grid.contains(r)) return;
+    double num_(String k) {
+      final v = (m[k] as num).toDouble();
+      if (!v.isFinite) throw const FormatException();
+      return v;
+    }
+
+    final x = num_('x'), y = num_('y');
+    final now = _raceMs;
+    final car = r.car;
+
+    // Fizik jihatdan mumkin bo'lgan masofadan uzoqqa sakrash qabul qilinmaydi.
+    // Zaxira vaqt bilan o'sadi, lekin ko'pi bilan bir soniyalik yo'lgacha.
+    final idle = math.min(now - r.lastStateMs, 1000) / 1000;
+    final budget = 60 + idle * Car.nitroSpeed * 1.15;
+    final dx = x - car.x, dy = y - car.y;
+    if (dx * dx + dy * dy > budget * budget) return;
+    final pos = track.locate(x, y, car.progress, window: budget + 60);
+    if (pos.lateral.abs() > Track.wallHalf + 20) return;
+
+    final vx = num_('vx'), vy = num_('vy');
+    const vmax = Car.nitroSpeed * 1.2;
+    if (vx * vx + vy * vy > vmax * vmax) return;
+    car
+      ..x = x
+      ..y = y
+      ..angle = wrapAngle(num_('a'))
+      ..vx = vx
+      ..vy = vy
+      ..nitroOn = m['n'] == true
+      ..sliding = m['d'] == true
+      ..lateral = pos.lateral
+      ..progress += wrapDistance(pos.s - car.progress, track.length);
+    r.lastStateMs = now;
+    _checkLap(r, now);
+  }
+
+  void _checkLap(Racer r, int now) {
+    while (r.finishMs == null &&
+        r.car.progress >= track.length * (r.lapsDone + 1)) {
+      r.lapsDone++;
+      final lap = now - r.lapStartMs;
+      r.lapStartMs = now;
+      if (r.bestLapMs == null || lap < r.bestLapMs!) r.bestLapMs = lap;
+      if (r.lapsDone >= laps) r.finishMs = now;
+    }
+  }
+
+  void _tick() {
+    final now = _raceMs;
+    if (now < 0) return;
+    phase = RoomPhase.racing;
+
+    const step = 16;
+    // Qurilma "uxlab" qolgan bo'lsa, o'tkazib yuborilgan vaqtni quvmaymiz.
+    if (now - _simMs > 500) _simMs = now - 500;
+    while (_simMs + step <= now) {
+      _simMs += step;
+      for (final b in _grid) {
+        if (!b.isBot) continue;
+        final cruise = b.finishMs == null ? 10000.0 : 300.0;
+        b.car.step(
+            track, b.bot!.drive(b.car, track, maxSpeed: cruise), step / 1000);
+        for (final o in _grid) {
+          if (identical(o, b)) continue;
+          b.car.collide(o.car.x, o.car.y, o.car.vx, o.car.vy);
+        }
+        _checkLap(b, _simMs);
+      }
+    }
+
+    _broadcast({
+      't': 'snap',
+      'ms': now,
+      'cars': [
+        for (final r in _grid)
+          [
+            r.id,
+            _r1(r.car.x),
+            _r1(r.car.y),
+            (r.car.angle * 1000).round(),
+            _r1(r.car.vx),
+            _r1(r.car.vy),
+            (r.car.nitroOn ? 1 : 0) | (r.car.sliding ? 2 : 0),
+            _r1(r.car.progress),
+            r.finishMs ?? -1,
+            r.isBot ? now - _simMs : now - r.lastStateMs,
+          ],
+      ],
+    });
+
+    final finished = _grid.any((r) => r.finishMs != null);
+    if (finished) _endAtMs ??= now + finishTimeoutMs;
+    if (humans.where(_grid.contains).every((r) => r.finishMs != null)) {
+      _endAtMs = math.min(_endAtMs ?? now, now + 2500);
+    }
+    if (now >= (_endAtMs ?? raceLimitMs)) _finish();
+  }
+
+  void _finish() {
+    _timer?.cancel();
+    _timer = null;
+    _clock.stop();
+    phase = RoomPhase.results;
+    final order = [..._grid]..sort(compareRacers);
+    _sendRoom();
+    _broadcast({
+      't': 'results',
+      'list': [
+        for (final r in order)
+          {
+            'id': r.id,
+            'name': r.name,
+            'color': r.color,
+            'bot': r.isBot,
+            'ms': r.finishMs,
+            'best': r.bestLapMs,
+          },
+      ],
+    });
+  }
+
+  static int compareRacers(Racer a, Racer b) {
+    final fa = a.finishMs, fb = b.finishMs;
+    if (fa != null && fb != null) return fa.compareTo(fb);
+    if (fa != null) return -1;
+    if (fb != null) return 1;
+    return b.car.progress.compareTo(a.car.progress);
+  }
+
+  static double _r1(double v) => (v * 10).round() / 10;
+
+  void _sendRoom() {
+    for (final h in humans.toList()) {
+      h.send?.call({
+        't': 'room',
+        'code': code,
+        'you': h.id,
+        'host': host!.id,
+        'phase': phase.name,
+        'track': track.id,
+        'laps': laps,
+        'bots': botCount,
+        'players': [
+          for (final r in phase == RoomPhase.lobby
+              ? [...humans, ..._bots]
+              : _grid)
+            {'id': r.id, 'name': r.name, 'color': r.color, 'bot': r.isBot},
+        ],
+      });
+    }
+  }
+
+  void _broadcast(Map<String, dynamic> msg) {
+    for (final h in humans.toList()) {
+      h.send?.call(msg);
+    }
+  }
+}
