@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:poyga/core/arena.dart';
 import 'package:poyga/core/car.dart';
+import 'package:poyga/core/damage.dart';
 import 'package:poyga/core/track.dart';
 
 void main() {
@@ -93,13 +94,81 @@ void main() {
     expect(events.last.by, 1);
   });
 
-  test('jon tugasa mashina ishdan chiqadi va tiklanadi', () {
+  test('jon tugasa, Usta bo\'lmasa poyga shu mashina uchun tugaydi', () {
     for (var i = 0; i < 3; i++) {
       use(0, Power.burgut);
       run(2500);
     }
-    expect(types(), ['hit', 'hit', 'wreck']);
-    expect(f[1].health, Arena.fullHealth);
+    expect(types(), ['hit', 'hit', 'out']);
+    expect(f[1].out, isTrue);
+    expect(f[1].health, 0);
+    expect(f[1].car.dead, isTrue);
+    // Ishdan chiqqan mashina endi nishon ham, qatnashchi ham emas.
+    expect(arena.ahead(f[0], 5000)!.id, 2);
+    expect(use(1, Power.shamol), isFalse);
+    f[1].car.vx = 500;
+    for (var i = 0; i < 600; i++) {
+      f[1].car.step(track, const CarInput(throttle: 1), 1 / 120);
+    }
+    expect(f[1].car.speed, lessThan(20));
+  });
+
+  test('jon tugaganda Usta o\'zi ishlab, mashinani qutqaradi', () {
+    f[1].health = 5;
+    f[1].slots.addAll([Power.gumbaz, Power.usta]);
+    arena.crash(f[1], const Crash(20, 0.5), now);
+    expect(types(), ['saved']);
+    expect(f[1].out, isFalse);
+    expect(f[1].health, 60);
+    expect(f[1].slots, [Power.gumbaz]);
+  });
+
+  test('devor va to\'qnashuv shikast beradi, tomoni to\'g\'ri', () {
+    // O'ng devorga qiya urilish.
+    final car = Car()..placeAt(track, 400, 60);
+    car.angle += 0.7;
+    car
+      ..vx = math.cos(car.angle) * 550
+      ..vy = math.sin(car.angle) * 550;
+    final meter = CrashMeter();
+    final got = <Crash>[];
+    for (var i = 0; i < 60; i++) {
+      car.step(track, const CarInput(throttle: 1), 1 / 120);
+      meter.afterStep(car, 1 / 120);
+      got.addAll(meter.take());
+    }
+    expect(got, isNotEmpty);
+    expect(got.first.damage, greaterThan(5));
+    expect(got.first.angle, inInclusiveRange(0.1, math.pi / 2 + 0.2));
+
+    // Chap tomondan urilgan mashina.
+    final a = Car(CarKind.lochin)..vy = -400;
+    final hit = a.collide(0, -30, 0, 0, 0, CarKind.qorgon.mass);
+    final m = CrashMeter()..afterCollision(a, hit, CarKind.qorgon.mass);
+    final c = m.take().single;
+    expect(c.angle, closeTo(-math.pi / 2, 0.01));
+    final b = Car(CarKind.qorgon)..vy = -400;
+    final hit2 = b.collide(0, -30, 0, 0, 0, CarKind.lochin.mass);
+    final m2 = CrashMeter()..afterCollision(b, hit2, CarKind.lochin.mass);
+    expect(m2.take().single.damage, lessThan(c.damage * 0.6),
+        reason: 'og\'ir mashina kamroq shikastlanadi');
+  });
+
+  test('gumbaz urilishdan ham saqlaydi, toza haydash shikast bermaydi', () {
+    use(1, Power.gumbaz);
+    arena.crash(f[1], const Crash(25, 0), now);
+    expect(f[1].health, 100);
+
+    for (final t in Track.all) {
+      final car = Car()..placeOnGrid(t, 0);
+      final bot = BotDriver(skill: 0.9, lane: 0);
+      final meter = CrashMeter();
+      while (car.progress < t.length) {
+        car.step(t, bot.drive(car, t), 1 / 60);
+        meter.afterStep(car, 1 / 60);
+      }
+      expect(meter.take(), isEmpty, reason: t.name);
+    }
   });
 
   test('arqon raqibni sekinlatadi, egasini tortadi', () {
@@ -167,6 +236,21 @@ void main() {
     }
   });
 
+  test('joy to\'la bo\'lsa, eng eski kuch yangisiga almashadi', () {
+    final (s, lateral) = arena.spots.first;
+    final human = Fighter(9, Car()..placeAt(track, s, lateral),
+        simulated: false);
+    final solo = Arena(track, [human], events.add);
+    human.slots.addAll([Power.burgut, Power.gumbaz]);
+    solo.kinds[0] = Power.usta;
+    solo.tick(0, 0.016);
+    expect(human.slots, [Power.gumbaz, Power.usta]);
+    expect(solo.kinds[0], isNull);
+    // Bitta yulduz faqat bir marta olinadi.
+    solo.tick(16, 0.016);
+    expect(human.slots, [Power.gumbaz, Power.usta]);
+  });
+
   test('olingan kuch keyinroq qaytadi, joy ikkitadan oshmaydi', () {
     final (s, lateral) = arena.spots.first;
     f[0].car.placeAt(track, s, lateral);
@@ -184,6 +268,10 @@ void main() {
       solo.tick(t, 0.016);
     }
     expect(human.slots.length, Arena.slotCount);
+    human.car.placeAt(track, s + 300, lateral);
+    for (final end = t + 8000; t < end; t += 16) {
+      solo.tick(t, 0.016);
+    }
     expect(solo.kinds.first, isNotNull);
   });
 }

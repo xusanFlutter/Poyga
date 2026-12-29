@@ -5,6 +5,7 @@ import 'dart:math' as math;
 
 import '../core/arena.dart';
 import '../core/car.dart';
+import '../core/damage.dart';
 import '../core/track.dart';
 
 /// Poyga serveri. Ilova ichida (Wi-Fi host yoki yakka o'yin) ham, alohida
@@ -19,7 +20,7 @@ class RaceServer {
   static const defaultPort = 4040;
   /// Xabarlar tuzilishi yoki fizika o'zgarsa oshiriladi: har xil versiyali
   /// o'yinchilar bir xonaga tushmaydi.
-  static const protocol = 5;
+  static const protocol = 6;
   static const maxPlayers = 8;
   static const maxRooms = 200;
   static const colorCount = 8;
@@ -167,8 +168,10 @@ class _Connection {
         r.setCar(me, CarKind.byName(m['k']));
       case 'config' when r.host == me:
         r.configure(m);
+      case 'crash':
+        r.onCrash(me, m);
       case 'use':
-        r.usePower(me, m['i'] as int);
+        r.usePower(me, m['i'] as int, m['k']);
       case 'start' when r.host == me:
         r.start();
       case 'lobby' when r.host == me:
@@ -273,8 +276,23 @@ class Room {
     _sendRoom();
   }
 
-  void usePower(Racer r, int slot) {
-    if (phase == RoomPhase.racing) _arena?.use(r, slot, _raceMs);
+  /// O'yinchi qurilmasi sezgan zarba. Shikastni server hisoblaydi.
+  void onCrash(Racer r, Map<String, dynamic> m) {
+    if (phase != RoomPhase.racing || !_grid.contains(r)) return;
+    final damage = (m['d'] as num).toDouble(), angle = (m['a'] as num).toDouble();
+    if (!damage.isFinite || !angle.isFinite || damage <= 0) return;
+    _arena?.crash(r, Crash(damage, wrapAngle(angle)), _raceMs);
+  }
+
+  /// [kind] — o'yinchi ekranda ko'rib bosgan kuch. Xabar yetib kelguncha
+  /// joylar surilgan bo'lsa, o'sha kuch topiladi; almashib ketgan bo'lsa,
+  /// boshqasi bexosdan ishlatilmaydi.
+  void usePower(Racer r, int slot, Object? kind) {
+    if (phase != RoomPhase.racing) return;
+    if (slot < 0 || slot >= r.slots.length || r.slots[slot].name != kind) {
+      slot = r.slots.indexWhere((p) => p.name == kind);
+    }
+    _arena?.use(r, slot, _raceMs);
   }
 
   void remove(Racer r) {
@@ -353,15 +371,19 @@ class Room {
     for (var i = 0; i < _grid.length; i++) {
       _grid[i].reset(track, i);
     }
-    _arena = powers
-        ? Arena(track, [..._grid], (e) => _broadcast({
+    _arena = Arena(
+        track,
+        [..._grid],
+        (e) => _broadcast({
               't': 'fx',
               'k': e.type,
               'id': e.id,
               'by': ?e.by,
               's': e.seconds,
-            }))
-        : null;
+              'a': (e.angle * 100).round() / 100,
+              'd': _r1(e.damage),
+            }),
+        powers: powers);
     phase = RoomPhase.countdown;
     _simMs = 0;
     _endAtMs = null;
@@ -443,6 +465,7 @@ class Room {
 
   void _checkLap(Racer r, int now) {
     while (r.finishMs == null &&
+        !r.out &&
         r.car.progress >= track.length * (r.lapsDone + 1)) {
       r.lapsDone++;
       final lap = now - r.lapStartMs;
@@ -470,12 +493,17 @@ class Room {
         final cruise = b.finishMs == null ? 10000.0 : 300.0;
         b.car.step(
             track, b.bot!.drive(b.car, track, maxSpeed: cruise), step / 1000);
+        if (b.finishMs == null) b.meter.afterStep(b.car, step / 1000);
+        if (b.out) continue;
         for (final o in _grid) {
           if (identical(o, b)) continue;
-          if (o.car.fallen || o.fallen) continue;
-          b.car.collide(
+          if (o.car.fallen || o.fallen || o.out) continue;
+          final hit = b.car.collide(
               o.car.x, o.car.y, o.car.vx, o.car.vy, o.car.z,
               o.car.kind.mass);
+          if (b.finishMs == null) {
+            b.meter.afterCollision(b.car, hit, o.car.kind.mass);
+          }
         }
         _checkLap(b, _simMs);
       }
@@ -500,7 +528,8 @@ class Room {
                 (r.fallen || r.car.fallen ? 8 : 0) |
                 (now < r.shieldUntil ? 16 : 0) |
                 (now < r.windUntil ? 32 : 0) |
-                (now < r.stunUntil ? 64 : 0),
+                (now < r.stunUntil ? 64 : 0) |
+                (r.out ? 128 : 0),
             _r1(r.car.progress),
             r.finishMs ?? -1,
             r.isBot ? now - _simMs : now - r.lastStateMs,
@@ -521,8 +550,11 @@ class Room {
 
     final finished = _grid.any((r) => r.finishMs != null);
     if (finished) _endAtMs ??= now + finishTimeoutMs;
-    if (humans.where(_grid.contains).every((r) => r.finishMs != null)) {
-      _endAtMs = math.min(_endAtMs ?? now, now + 2500);
+    final active = humans.where(_grid.contains);
+    if (active.every((r) => r.finishMs != null || r.out)) {
+      // Portlash va xabar ko'rinishi uchun biroz ko'proq kutiladi.
+      final wait = active.any((r) => r.out) ? 4500 : 2500;
+      _endAtMs = math.min(_endAtMs ?? now + wait, now + wait);
     }
     if (now >= (_endAtMs ?? raceLimitMs)) _finish();
   }
@@ -546,6 +578,7 @@ class Room {
             'bot': r.isBot,
             'ms': r.finishMs,
             'best': r.bestLapMs,
+            'out': r.out,
           },
       ],
     });
@@ -556,6 +589,8 @@ class Room {
     if (fa != null && fb != null) return fa.compareTo(fb);
     if (fa != null) return -1;
     if (fb != null) return 1;
+    // Ishdan chiqqanlar yo'lda qolganlardan keyin turadi.
+    if (a.out != b.out) return a.out ? 1 : -1;
     return b.car.progress.compareTo(a.car.progress);
   }
 

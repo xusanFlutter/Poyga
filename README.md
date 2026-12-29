@@ -70,9 +70,20 @@ Lobbyda tanlanadi, poyga paytida almashmaydi.
 
 Ko'rsatkichlar `lib/core/car.dart` dagi `CarKind` da.
 
+## Shikast
+
+Devorga urilish va qirilish, boshqa mashina bilan to'qnashuv va Burgut mashinani
+shikastlaydi, kuzov aynan urilgan joyidan pachoqlanadi. Og'ir mashina kamroq
+zarar ko'radi, Gumbaz hammasidan saqlaydi.
+
+- 50% dan kam: mashina tutaydi, 25% dan kam: olov chiqadi
+- 0%: qo'lda Usta bo'lsa, u o'zi ishlab 60% gacha tiklaydi; bo'lmasa poyga shu
+  ishtirokchi uchun tugaydi va u qolganlarni kuzatadi
+
 ## Kuchlar
 
-Yo'ldagi koshin yulduzlaridan yig'iladi, bir vaqtda ikkitasi saqlanadi. Host
+Yo'ldagi koshin yulduzlaridan yig'iladi, bir vaqtda ikkitasi saqlanadi.
+Ikkalasi band bo'lsa, eng eskisi (Q) yangi olinganiga almashadi. Host kuchlarni
 lobbyda o'chirib qo'yishi mumkin.
 
 - **Burgut** — oldindagi eng yaqin raqibni quvadi; drift uni adashtiradi
@@ -106,7 +117,11 @@ Poyga ichidagi sozlama tugmasi orqali tanlanadi va saqlanadi:
 | Yengil | oldindan hisoblangan yorug'lik, effektlarsiz | |
 | O'rta | haqiqiy soya, teksturalar, tutun, bloom | Android |
 | Yuqori | + atrof soyasi, ko'cha va tunnel chiroqlari, quyuq o'simliklar | iPhone, Windows, Linux |
-| Maksimal | + akslanish, quyosh nurlari, linza shu'lasi, 1024 px teksturalar | Mac |
+| Maksimal | + akslanish, linza shu'lasi, 1024 px teksturalar | Mac |
+
+Shu menyuda **aqlli kattalashtirish** ham bor: sahna kamroq pikselda chizilib,
+`shaders/tiniq.frag` bilan tiklanadi. "Sifat" (85%, standart) deyarli
+sezilmaydi, "Tezlik" (67%) tezroq, lekin mayda detal yumshoqroq.
 
 Teksturalar ham, modellar ham kod bilan yaratiladi (`textures.dart`,
 `world_mesh.dart`). Kadr tezligi tushsa, dvigatel piksellar sonini o'zi

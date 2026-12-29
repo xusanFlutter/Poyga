@@ -82,6 +82,9 @@ class Car {
   double nitro = 0.5;
   bool nitroOn = false, sliding = false;
 
+  /// Nitro oxirigacha sarflandi: tugma qo'yib yuborilmaguncha qayta yonmaydi.
+  bool _nitroSpent = false;
+
   /// Balandlik va vertikal tezlik; [slope] — mashina burni bo'ylab qiyalik.
   double z = 0, vz = 0, slope = 0;
 
@@ -103,10 +106,13 @@ class Car {
     switch (type) {
       case 'wind':
         wind = seconds;
-      case 'hit' || 'wreck':
+      case 'out':
+        dead = true;
+        clearEffects();
+      case 'hit' || 'saved':
         stun = seconds;
         wind = pull = 0;
-        final keep = type == 'hit' ? 0.5 : 0.25;
+        final keep = type == 'hit' ? 0.5 : 0.35;
         vx *= keep;
         vy *= keep;
       case 'drag' || 'repair':
@@ -132,6 +138,14 @@ class Car {
   /// Oxirgi qadamdagi devor zarbasi kuchi (effektlar uchun).
   double wallHit = 0;
 
+  /// Hozir devorga tegib turibdimi va zarba kuzovning qaysi tomoniga tekkani
+  /// (burunga nisbatan burchak).
+  bool wallTouch = false;
+  double hitAngle = 0;
+
+  /// Ishdan chiqqan: boshqarib bo'lmaydi, sekin to'xtaydi.
+  bool dead = false;
+
   double get speed => math.sqrt(vx * vx + vy * vy);
 
   void placeOnGrid(Track track, int slot) {
@@ -156,8 +170,12 @@ class Car {
 
   void step(Track track, CarInput input, double dt) {
     landHit = wallHit = 0;
+    wallTouch = false;
     _tickEffects(dt);
-    if (stun > 0) input = const CarInput();
+    // Tugma holati zarba yoki sakrash paytida ham kuzatiladi.
+    final nitroHeld = input.nitro;
+    if (!nitroHeld) _nitroSpent = false;
+    if (stun > 0 || dead) input = const CarInput();
     if (fallen) return _fallStep(track, dt);
     if (airborne) return _airStep(track, input, dt);
     final c = math.cos(angle), s = math.sin(angle);
@@ -166,10 +184,13 @@ class Car {
 
     final grass = lateral.abs() > track.halfAt(progress);
 
-    nitroOn = input.nitro && nitro > 0 && input.throttle > 0;
+    nitroOn =
+        input.nitro && !_nitroSpent && nitro > 0 && input.throttle > 0;
     if (nitroOn) {
       nitro = math.max(0, nitro - 0.45 * dt);
-    } else {
+      if (nitro == 0) _nitroSpent = true;
+    } else if (!nitroHeld) {
+      // Faqat tugma bosilmagan paytda yig'iladi.
       final driftBonus = sliding && vf > 200 ? 0.22 : 0.0;
       nitro = math.min(1, nitro + (0.05 + driftBonus) * dt);
     }
@@ -196,6 +217,7 @@ class Car {
     // Tepalikka sekinroq, pastga tezroq.
     vf -= gravity * 0.5 * slope * dt;
     if (stun > 0) vf *= math.exp(-0.9 * dt);
+    if (dead) vf *= math.exp(-1.6 * dt);
     // Dumalash qarshiligi.
     vf *= math.exp(-(input.throttle > 0 ? 0.05 : 0.55) * dt);
 
@@ -283,8 +305,9 @@ class Car {
     final s = track.isVoid(from) ? track.afterGap(from) + 60 : from;
     placeAt(track, s, 0);
     clearEffects();
-    vx = math.cos(angle) * 200;
-    vy = math.sin(angle) * 200;
+    final speed = dead ? 0.0 : 200.0;
+    vx = math.cos(angle) * speed;
+    vy = math.sin(angle) * speed;
   }
 
   /// Yerda turgan mashina uchun balandlikning o'zgarish tezligi.
@@ -333,6 +356,8 @@ class Car {
     x -= nx * over;
     y -= ny * over;
     lateral = limit * side;
+    wallTouch = true;
+    hitAngle = wrapAngle(math.atan2(ny, nx) - angle);
     final out = vx * nx + vy * ny;
     if (out > 0) {
       vx -= nx * out * 1.3;
@@ -367,6 +392,7 @@ class Car {
     y += ny * push;
     final rel = (vx - ovx) * nx + (vy - ovy) * ny;
     if (rel >= 0) return 0.01;
+    hitAngle = wrapAngle(math.atan2(-ny, -nx) - angle);
     vx -= nx * rel * 1.3 * share;
     vy -= ny * rel * 1.3 * share;
     return -rel;

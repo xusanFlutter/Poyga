@@ -901,7 +901,12 @@ class ResultsScreen extends StatelessWidget {
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
-                    Text(r.ms == null ? 'Yetib kelmadi' : formatMs(r.ms),
+                    Text(
+                        r.out
+                            ? 'Ishdan chiqdi'
+                            : r.ms == null
+                                ? 'Yetib kelmadi'
+                                : formatMs(r.ms),
                         style: const TextStyle(
                             fontSize: 16,
                             fontWeight: FontWeight.w700,

@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'car.dart';
+import 'damage.dart';
 import 'track.dart';
 
 /// Trassadan yig'iladigan kuchlar.
@@ -27,13 +28,18 @@ class Fighter {
   final bool simulated;
 
   bool fallen = false, done = false;
+
+  /// Mashinasi butunlay ishdan chiqqan: poyga u uchun tugagan.
+  bool out = false;
+  final meter = CrashMeter();
   double health = Arena.fullHealth;
   final List<Power> slots = [];
   int shieldFrom = -1, shieldUntil = -1, windUntil = -1, stunUntil = -1;
   int _nextUse = 5000;
 
   void resetFight() {
-    fallen = done = false;
+    fallen = done = out = car.dead = false;
+    meter.take();
     health = Arena.fullHealth;
     slots.clear();
     shieldFrom = shieldUntil = windUntil = stunUntil = -1;
@@ -57,21 +63,27 @@ class Hazard {
 
 /// Hodisa: o'yinchi mashinasiga ta'sir va ekrandagi xabar shundan olinadi.
 class ArenaEvent {
-  const ArenaEvent(this.type, this.id, {this.by, this.seconds = 0});
+  const ArenaEvent(this.type, this.id,
+      {this.by, this.seconds = 0, this.angle = 0, this.damage = 0});
 
-  /// wind, hit, wreck, block, reflect, dodge, drag, pull, repair
+  /// wind, hit, saved, out, crash, block, reflect, dodge, drag, pull, repair
   final String type;
   final int id;
   final int? by;
   final double seconds;
+
+  /// Zarba tomoni va kuchi: kuzov shu joyidan pachoqlanadi.
+  final double angle, damage;
 }
 
 /// Jang qoidalari. Faqat serverda ishlaydi: kim kuch olgani va kimga tekkanini
 /// mijozlar emas, shu sinf hal qiladi.
 class Arena {
-  Arena(this.track, this.fighters, this.emit, {math.Random? random})
+  /// [powers] o'chiq bo'lsa, trassada kuch bo'lmaydi, shikast esa qoladi.
+  Arena(this.track, this.fighters, this.emit,
+      {math.Random? random, bool powers = true})
       : random = random ?? math.Random() {
-    spots = spotsOf(track);
+    spots = powers ? spotsOf(track) : const [];
     kinds = [for (final _ in spots) _randomPower()];
     _respawn = List.filled(spots.length, 0);
   }
@@ -122,7 +134,8 @@ class Arena {
     return null;
   }
 
-  bool _canBeHit(Fighter f) => !f.done && !f.fallen && !f.car.fallen;
+  bool _canBeHit(Fighter f) =>
+      !f.done && !f.out && !f.fallen && !f.car.fallen;
 
   /// Jar oldida va havoda tegmaydi: aks holda har zarba jarga tushirardi.
   bool _exposed(Fighter f) =>
@@ -188,12 +201,52 @@ class Arena {
     return true;
   }
 
-  void _effect(String type, Fighter f, double seconds, {int? by}) {
+  void _effect(String type, Fighter f, double seconds,
+      {int? by, double angle = 0, double damage = 0}) {
     if (f.simulated) f.car.applyEffect(type, seconds);
-    emit(ArenaEvent(type, f.id, by: by, seconds: seconds));
+    emit(ArenaEvent(type, f.id,
+        by: by, seconds: seconds, angle: angle, damage: damage));
+  }
+
+  /// Devor yoki boshqa mashinaga urilish. Gumbaz bundan ham saqlaydi.
+  void crash(Fighter f, Crash c, int now) {
+    if (f.done || f.out || shielded(f, now)) return;
+    final damage = c.damage.clamp(0.0, 30.0) / math.sqrt(f.car.kind.mass);
+    f.health -= damage;
+    if (f.health > 0) {
+      emit(ArenaEvent('crash', f.id, angle: c.angle, damage: damage));
+    } else {
+      _broken(f, now, angle: c.angle, damage: damage);
+    }
+  }
+
+  /// Jon tugadi: Usta bo'lsa qutqaradi, bo'lmasa poyga shu ishtirokchi uchun
+  /// tugaydi.
+  void _broken(Fighter f, int now,
+      {int? by, double angle = 0, double damage = 0}) {
+    if (f.slots.remove(Power.usta)) {
+      f
+        ..health = 60
+        ..stunUntil = now + 1200;
+      _effect('saved', f, 1.2, by: by);
+      return;
+    }
+    f
+      ..health = 0
+      ..out = true
+      ..shieldUntil = -1
+      ..windUntil = -1
+      ..slots.clear();
+    _effect('out', f, 0, by: by, angle: angle, damage: damage);
   }
 
   void tick(int now, double dt) {
+    for (final f in fighters) {
+      if (!f.simulated) continue;
+      for (final c in f.meter.take()) {
+        crash(f, c, now);
+      }
+    }
     _pickups(now);
     for (final h in hazards.toList()) {
       if (now >= h.until) {
@@ -235,12 +288,14 @@ class Arena {
       final (s, lateral) = spots[i];
       for (final f in fighters) {
         final c = f.car;
-        if (f.slots.length >= slotCount || !_canBeHit(f)) continue;
+        if (!_canBeHit(f)) continue;
         if ((c.lateral - lateral).abs() > 30 ||
             wrapDistance(c.progress - s, track.length).abs() > 34 ||
             (c.z - track.heightAt(s)).abs() > 40) {
           continue;
         }
+        // Joy to'la bo'lsa, eng eski kuch (birinchisi) yangisiga almashadi.
+        if (f.slots.length >= slotCount) f.slots.removeAt(0);
         f.slots.add(kinds[i]!);
         kinds[i] = null;
         _respawn[i] = now + _respawnMs;
@@ -292,13 +347,12 @@ class Arena {
   void _damage(Fighter t, double amount, int by, int now) {
     // Yengil mashina ko'proq shikastlanadi.
     t.health -= amount / math.sqrt(t.car.kind.mass);
+    // Burgut orqadan uradi.
     if (t.health <= 0) {
-      t.health = fullHealth;
-      t.stunUntil = now + 2200;
-      _effect('wreck', t, 2.2, by: by);
+      _broken(t, now, by: by, angle: math.pi, damage: amount);
     } else {
       t.stunUntil = now + 900;
-      _effect('hit', t, 0.9, by: by);
+      _effect('hit', t, 0.9, by: by, angle: math.pi, damage: amount);
     }
   }
 
@@ -323,7 +377,7 @@ class Arena {
             final t? => _exposed(t) && !shielded(t, now),
             null => false,
           },
-        Power.usta => f.health < 65,
+        Power.usta => f.health < 55,
       };
       if (good && use(f, i, now)) {
         f._nextUse = now + 3500 + random.nextInt(4000);

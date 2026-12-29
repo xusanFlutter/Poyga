@@ -6,6 +6,7 @@ import 'package:poyga/main.dart';
 import 'package:poyga/net/game_client.dart';
 import 'package:poyga/net/race_session.dart';
 import 'package:poyga/ui/menu_screens.dart';
+import 'package:poyga/ui/scene3d/gfx.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -75,6 +76,21 @@ void main() {
         expect(find.textContaining('Aylana 1/3'), findsOneWidget);
         expect(find.byTooltip('Chiqish'), findsOneWidget);
         expect(find.textContaining('Burgut'), findsOneWidget);
+        if (track == Track.all.first) {
+          await tester.tap(find.byTooltip('Grafika'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          for (final u in Upscale.values) {
+            expect(find.text(u.title), findsOneWidget);
+          }
+          await tester.ensureVisible(find.text('Tezlik'));
+          await tester.pump();
+          await tester.tap(find.text('Tezlik'));
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.pump(const Duration(milliseconds: 400));
+          expect(Gfx.upscale, Upscale.tezlik);
+          Gfx.upscale = Upscale.sifat;
+        }
       }
 
       client.results = const [

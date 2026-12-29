@@ -573,7 +573,7 @@ class WorldMesh {
 
   /// Yo'l bo'yidagi o't tutamlari: tezlik hissini va jonlilikni oshiradi.
   void _tufts() {
-    lit.finish = Finish.plain;
+    lit.finish = Finish.tuft;
     final rnd = math.Random(41);
     final dry = track.theme == TrackTheme.steppe;
     final low = Color.lerp(colors.shoulder, _black, 0.25)!;

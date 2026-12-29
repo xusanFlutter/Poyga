@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -123,6 +124,7 @@ class _RaceScreenState extends State<RaceScreen>
       if (_sendIn <= 0) {
         _sendIn = 1 / 30;
         widget.client.send(s.stateMessage());
+        s.takeCrashes().forEach(widget.client.send);
       }
     }
     _view3d?.update(dt, _marks);
@@ -159,7 +161,7 @@ class _RaceScreenState extends State<RaceScreen>
   }
 
   void _use(int slot) {
-    if (slot < s.slots.length && !s.finished) widget.client.usePower(slot);
+    if (slot < s.slots.length && !s.finished && !s.out) widget.client.usePower(slot);
   }
 
   Future<void> _confirmLeave() async {
@@ -276,16 +278,33 @@ class _RaceScreenState extends State<RaceScreen>
                       backgroundColor: Palette.night.withValues(alpha: 0.7)),
                   icon: const Icon(Icons.close_rounded),
                 ),
-                PopupMenuButton<GfxQuality>(
+                PopupMenuButton<Enum>(
                   tooltip: 'Grafika',
-                  initialValue: Gfx.quality,
-                  onSelected: _setQuality,
+                  onSelected: (v) {
+                    if (v is GfxQuality) unawaited(_setQuality(v));
+                    if (v is Upscale) unawaited(Gfx.saveUpscale(v));
+                  },
                   style: IconButton.styleFrom(
                       backgroundColor: Palette.night.withValues(alpha: 0.7)),
                   icon: const Icon(Icons.tune_rounded),
                   itemBuilder: (_) => [
+                    const PopupMenuItem(
+                        enabled: false, height: 32, child: Text('Grafika')),
                     for (final q in GfxQuality.values)
-                      PopupMenuItem(value: q, child: Text(q.title)),
+                      CheckedPopupMenuItem(
+                          value: q,
+                          checked: q == Gfx.quality,
+                          child: Text(q.title)),
+                    const PopupMenuDivider(),
+                    const PopupMenuItem(
+                        enabled: false,
+                        height: 32,
+                        child: Text('Aqlli kattalashtirish')),
+                    for (final u in Upscale.values)
+                      CheckedPopupMenuItem(
+                          value: u,
+                          checked: u == Gfx.upscale,
+                          child: Text(u.title)),
                   ],
                 ),
               ]),
@@ -520,7 +539,7 @@ class _Speed extends StatelessWidget {
           style: const TextStyle(shadows: _textShadow),
         ),
         const SizedBox(height: 4),
-        if (s.pickups.isNotEmpty) ...[
+        ...[
           Semantics(
             label: 'Mashina holati ${s.health.round()} foiz',
             child: ClipRRect(
@@ -529,10 +548,12 @@ class _Speed extends StatelessWidget {
                 width: 170,
                 child: LinearProgressIndicator(
                   value: s.health / Arena.fullHealth,
-                  minHeight: 7,
-                  color: s.health > 40
+                  minHeight: 9,
+                  color: s.health >= 50
                       ? const Color(0xFF7BC96F)
-                      : Palette.red,
+                      : s.health >= 25
+                          ? Palette.saffron
+                          : Palette.red,
                   backgroundColor: Palette.night.withValues(alpha: 0.8),
                 ),
               ),
@@ -584,6 +605,12 @@ class _CenterMessage extends StatelessWidget {
       text = 'Olg\'a!';
       size = 80;
       color = Palette.turquoise;
+    } else if (s.out && !s.finished) {
+      text = t - s.outAt < 3.5
+          ? 'Mashina ishdan chiqdi!'
+          : 'Poyga siz uchun tugadi';
+      size = 40;
+      color = Palette.red;
     } else if (s.finished) {
       text = 'Marra! ${s.position}-o\'rin';
       color = Palette.saffron;

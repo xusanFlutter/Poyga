@@ -5,6 +5,7 @@ import 'package:poyga/core/arena.dart';
 import 'package:poyga/core/car.dart';
 import 'package:poyga/core/track.dart';
 import 'package:poyga/ui/scene3d/car_mesh.dart';
+import 'package:poyga/ui/scene3d/dents.dart';
 import 'package:poyga/ui/scene3d/mesh_builder.dart';
 import 'package:poyga/ui/scene3d/power_mesh.dart';
 import 'package:poyga/ui/scene3d/race_view_3d.dart';
@@ -85,6 +86,34 @@ void main() {
     });
   }
 
+  test('zarba faqat tekkan joyni ichkariga ezadi, tuzatilsa tiklanadi', () {
+    final source = buildCarModel(carColors[0]).paint;
+    final map = DentMap()..hit(20, 0);
+    final bent = map.apply(source, paint: true);
+    check(bent, 'pachoq kuzov', maxVertices: 30000);
+    final a = source.positions, b = bent.positions;
+    var front = 0.0, rear = 0.0;
+    for (var i = 0; i < a.length; i += 3) {
+      final moved = (a[i] - b[i]).abs() + (a[i + 2] - b[i + 2]).abs();
+      if (a[i] > 1.7) front = math.max(front, a[i] - b[i]);
+      if (a[i] < 0) rear = math.max(rear, moved);
+    }
+    expect(front, greaterThan(0.12));
+    expect(rear, 0);
+    expect(bent.colors, isNot(source.colors));
+    map.repair();
+    expect(identical(map.apply(source), source), isTrue);
+
+    for (var i = 0; i < 300; i++) {
+      map.hit(8, i * 0.37);
+    }
+    map.wreck(0);
+    expect(map.dents.length, lessThanOrEqualTo(DentMap.maxDents));
+    final burnt = map.apply(source, paint: true);
+    expect(burnt.positions.every((v) => v.isFinite), isTrue);
+    expect(burnt.colors[0], lessThan(0.15));
+  });
+
   test('kuchlar modellari to\'g\'ri', () {
     for (final p in Power.values) {
       check(buildPickup(p), p.name, maxVertices: 2000);
@@ -135,7 +164,8 @@ void main() {
 
   test('teksturalar choksiz va normal xarita to\'g\'ri', () {
     final all = generateTextures(64);
-    expect(all.keys.toSet(), Finish.values.toSet()..remove(Finish.plain));
+    expect(all.keys.toSet(), Finish.values.toSet()
+      ..removeAll([Finish.plain, Finish.tuft]));
     for (final MapEntry(key: f, value: t) in all.entries) {
       expect(t.color.length, 64 * 64 * 4);
       for (var i = 0; i < t.normal.length; i += 4) {

@@ -16,13 +16,16 @@ enum GameMode { solo, host, guest }
 
 class RaceResult {
   const RaceResult(this.id, this.name, this.color, this.ms, this.best,
-      [this.kind = CarKind.karvon]);
+      [this.kind = CarKind.karvon, this.out = false]);
 
   final int id;
   final String name;
   final int color;
   final int? ms, best;
   final CarKind kind;
+
+  /// Mashinasi ishdan chiqib, poygani tugata olmagan.
+  final bool out;
 }
 
 /// Ilovaning butun tarmoq holati. UI shu obyektni tinglaydi.
@@ -165,7 +168,12 @@ class GameClient extends ChangeNotifier {
       });
 
   void chooseCar(CarKind kind) => send({'t': 'car', 'k': kind.name});
-  void usePower(int slot) => send({'t': 'use', 'i': slot});
+  void usePower(int slot) {
+    final slots = session?.slots ?? const [];
+    if (slot < 0 || slot >= slots.length) return;
+    send({'t': 'use', 'i': slot, 'k': slots[slot].name});
+  }
+
   void startRace() => send({'t': 'start'});
   void backToLobby() => send({'t': 'lobby'});
 
@@ -219,7 +227,7 @@ class GameClient extends ChangeNotifier {
         results = [
           for (final r in m['list'] as List)
             RaceResult(r['id'] as int, r['name'] as String, r['color'] as int,
-                r['ms'] as int?, r['best'] as int?, CarKind.byName(r['k'])),
+                r['ms'] as int?, r['best'] as int?, CarKind.byName(r['k']), r['out'] == true),
         ];
         stage = Stage.results;
         notifyListeners();

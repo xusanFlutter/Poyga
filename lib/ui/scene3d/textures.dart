@@ -57,7 +57,7 @@ double _step(double a, double b, double x) {
 /// Sof hisob-kitob: alohida isolate'da ishlaydi, ekran qotmaydi.
 Map<Finish, TextureData> generateTextures(int size) => {
       for (final f in Finish.values)
-        if (f != Finish.plain) f: _generate(f, size),
+        if (f != Finish.plain && f != Finish.tuft) f: _generate(f, size),
     };
 
 TextureData _generate(Finish finish, int n) {
@@ -116,7 +116,7 @@ TextureData _generate(Finish finish, int n) {
           bump = 4;
           final k = 0.5 + leaf * 0.55;
           put(color, i, k * 0.96, k, k * 0.86);
-        case Finish.plain:
+        case Finish.plain || Finish.tuft:
       }
     }
   }

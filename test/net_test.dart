@@ -113,6 +113,50 @@ void main() {
     await until(() => b.isHost);
   });
 
+  test('urilish hammaga ko\'rinadi, jon tugasa poyga shu odam uchun tugaydi',
+      () async {
+    await bothInLobby();
+    a.startRace();
+    await until(() => a.session != null && b.session != null);
+    void tick() {
+      for (final c in [a, b]) {
+        c.session?.tick(0.01, const CarInput());
+      }
+    }
+
+    await until(() {
+      tick();
+      return a.session!.raceTime > 0.3;
+    });
+    a.send({'t': 'crash', 'd': 12.0, 'a': 0.5});
+    a.send({'t': 'crash', 'd': -50, 'a': 0});
+    a.send({'t': 'crash', 'd': 'x'});
+    await until(() => b.session!.dents.isNotEmpty);
+    final (id, damage, angle) = b.session!.dents.single;
+    expect(id, a.myId);
+    expect(damage, closeTo(12, 0.2));
+    expect(angle, 0.5);
+    await until(() => a.session!.health < 95);
+    expect(a.session!.health, closeTo(88, 1));
+
+    for (var i = 0; i < 4; i++) {
+      a.send({'t': 'crash', 'd': 999, 'a': 0});
+    }
+    await until(() => a.session!.out && b.session!.remotes[a.myId]!.out);
+    expect(a.session!.position, 2);
+    expect(b.session!.position, 1);
+    // Ikkinchi o'yinchi davom etadi, birinchisi uni kuzatadi.
+    a.session!.raceTime += 5;
+    expect(a.session!.watched!.info.id, b.myId);
+    expect(a.stage, Stage.race);
+
+    for (var i = 0; i < 5; i++) {
+      b.send({'t': 'crash', 'd': 30, 'a': 0});
+    }
+    await until(() => a.stage == Stage.results && b.stage == Stage.results);
+    expect(a.results.every((r) => r.out && r.ms == null), isTrue);
+  });
+
   test('mashina tanlovi hammaga ko\'rinadi va poygaga o\'tadi', () async {
     await bothInLobby();
     CarKind seen(GameClient c, int id) =>

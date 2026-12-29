@@ -221,6 +221,36 @@ void main() {
     expect(heavy.vx, greaterThan(light.vx + 40));
   });
 
+  test('nitro tugagach o\'chadi, tugma qo\'yib yuborilgandagina yig\'iladi', () {
+    final track = Track.all.first;
+    final car = Car()..placeOnGrid(track, 0);
+    final bot = BotDriver(skill: 1, lane: 0);
+    void drive(double seconds, bool held, [void Function()? each]) {
+      for (var t = 0.0; t < seconds; t += 1 / 120) {
+        final d = bot.drive(car, track);
+        car.step(track,
+            CarInput(throttle: 1, steer: d.steer, nitro: held), 1 / 120);
+        each?.call();
+      }
+    }
+
+    // 0.5 zaxira 0.45/s tezlikda taxminan 1.1 soniyada tugaydi.
+    drive(1.5, true);
+    expect(car.nitro, 0);
+    drive(3, true, () {
+      expect(car.nitroOn, isFalse, reason: 'bosiq tursa ham qayta yonmaydi');
+      expect(car.nitro, 0, reason: 'bosiq tursa yig\'ilmaydi');
+    });
+    // Zarba paytida ham bosiq tugma "qo'yib yuborilgan" hisoblanmaydi.
+    car.applyEffect('hit', 0.3);
+    drive(0.5, true, () => expect(car.nitro, 0));
+
+    drive(1, false);
+    expect(car.nitro, greaterThan(0.04));
+    drive(1 / 60, true);
+    expect(car.nitroOn, isTrue, reason: 'qayta bosilganda ishlaydi');
+  });
+
   test('to\'qnashuv mashinalarni ajratadi', () {
     final a = Car()..vx = 100;
     final hit = a.collide(30, 0, 0, 0);

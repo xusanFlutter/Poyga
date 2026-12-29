@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import '../core/arena.dart';
 import '../core/car.dart';
+import '../core/damage.dart';
 import '../core/track.dart';
 
 class PlayerInfo {
@@ -31,7 +32,7 @@ class RemoteCar {
 
   /// Jang holati: serverdan keladi.
   double health = Arena.fullHealth;
-  bool shield = false, wind = false, stunned = false;
+  bool shield = false, wind = false, stunned = false, out = false;
 
   double _tx = 0, _ty = 0, _ta = 0, _tz = 0, _vz = 0, _age = 0;
 
@@ -65,6 +66,7 @@ class RemoteCar {
     shield = flags & 16 != 0;
     wind = flags & 32 != 0;
     stunned = flags & 64 != 0;
+    out = flags & 128 != 0;
     health = d(12);
     progress = d(7);
     final f = c[8] as int;
@@ -163,6 +165,37 @@ class RaceSession {
   bool shield = false;
   List<Power> slots = const [];
 
+  /// Mashinam ishdan chiqdi: poyga men uchun tugadi. [outAt] — qachon.
+  bool out = false;
+  double outAt = 0;
+
+  final _meter = CrashMeter();
+
+  /// Ko'rinish uchun navbat: kimning kuzovi qayerdan pachoqlandi. Kuchi
+  /// `null` bo'lsa, mashina tuzatilgan.
+  final List<(int id, double? damage, double angle)> dents = [];
+
+  /// Serverga yuborilishi kerak bo'lgan zarbalar.
+  List<Map<String, dynamic>> takeCrashes() => [
+        for (final c in _meter.take())
+          {
+            't': 'crash',
+            'd': (c.damage * 100).round() / 100,
+            'a': (c.angle * 100).round() / 100,
+          },
+      ];
+
+  /// Ishdan chiqqach kuzatiladigan mashina: eng oldinda ketayotgani.
+  RemoteCar? get watched {
+    if (!out || raceTime - outAt < 3.5) return null;
+    RemoteCar? best;
+    for (final r in remotes.values) {
+      if (r.out || r.finishMs != null) continue;
+      if (best == null || r.progress > best.progress) best = r;
+    }
+    return best;
+  }
+
   /// Trassadagi kuchlar (`null` — olingan) va uchayotgan narsalar.
   List<Power?> pickups = const [];
   List<Hazard> hazards = const [];
@@ -192,16 +225,27 @@ class RaceSession {
   String _name(Object? id) => remotes[id]?.info.name ?? 'Raqib';
 
   void onEvent(Map<String, dynamic> m) {
-    final type = m['k'] as String, by = m['by'];
+    final type = m['k'] as String, by = m['by'], id = m['id'] as int;
+    final damage = (m['d'] as num? ?? 0).toDouble();
+    if (type == 'repair' || type == 'saved') {
+      dents.add((id, null, 0));
+    } else if (damage > 0) {
+      dents.add((id, type == 'out' ? 60 : damage, (m['a'] as num).toDouble()));
+    }
+    if (dents.length > 200) dents.removeRange(0, 100);
     if (m['id'] == me.id) {
       if (!finished) car.applyEffect(type, (m['s'] as num).toDouble());
       switch (type) {
         case 'hit':
           shake = 1;
           _say('${_name(by)} sizga tekkizdi', good: false);
-        case 'wreck':
+        case 'saved':
           shake = 1;
-          _say('Mashina ishdan chiqdi', good: false);
+          _say('Usta mashinani qutqardi!', good: true);
+        case 'out':
+          shake = 1;
+          out = true;
+          outAt = raceTime;
         case 'drag':
           _say('${_name(by)} arqon tashladi', good: false);
         case 'block':
@@ -211,13 +255,15 @@ class RaceSession {
         case 'dodge':
           _say('Burgut adashdi!', good: true);
       }
+    } else if (type == 'out') {
+      _say('${_name(id)} ishdan chiqdi', good: by == me.id);
     } else if (by == me.id) {
       final who = _name(m['id']);
       switch (type) {
         case 'hit':
           _say('$who: tegdi', good: true);
-        case 'wreck':
-          _say('$who ishdan chiqdi', good: true);
+        case 'saved':
+          _say('$who: Usta qutqardi', good: false);
         case 'drag':
           _say('$who arqonga ilindi', good: true);
         case 'block':
@@ -247,6 +293,10 @@ class RaceSession {
   int get position {
     var p = 1;
     for (final r in remotes.values) {
+      if (r.out != out) {
+        if (out) p++;
+        continue;
+      }
       final mine = finishMs, other = r.finishMs;
       if (other != null) {
         if (mine == null || other < mine) p++;
@@ -264,7 +314,11 @@ class RaceSession {
         final f = c[8] as int;
         finishMs = f < 0 ? null : f;
         shield = (c[6] as int) & 16 != 0;
-        health = (c[12] as num).toDouble();
+        final next = (c[12] as num).toDouble();
+        if (next < 50 && health >= 50) {
+          _say('Mashina tutayapti: Usta oling!', good: false);
+        }
+        health = next;
         slots = [for (final p in c[13] as List) Power.values[p as int]];
       } else {
         remotes[id]?.onSnapshot(c as List);
@@ -312,19 +366,23 @@ class RaceSession {
       _acc -= _dt;
       car.step(
           track,
-          finished ? _autopilot.drive(car, track, maxSpeed: 320) : input,
+          finished && !out
+              ? _autopilot.drive(car, track, maxSpeed: 320)
+              : input,
           _dt);
+      if (!finished && !out) _meter.afterStep(car, _dt);
       if (car.wallHit > 60) shake = math.max(shake, car.wallHit / 400);
       if (car.landHit > 90) shake = math.max(shake, car.landHit / 420);
       for (final r in remotes.values) {
-        if (r.fallen) continue;
+        if (r.fallen || r.out || out) continue;
         final hit = car.collide(
             r.x, r.y, r.vx, r.vy, r.z, r.info.kind.mass);
+        if (!finished) _meter.afterCollision(car, hit, r.info.kind.mass);
         if (hit > 40) shake = math.max(shake, hit / 350);
       }
     }
     shake = math.min(shake, 1);
-    if (!finished && car.progress >= track.length * (lapsDone + 1)) {
+    if (!finished && !out && car.progress >= track.length * (lapsDone + 1)) {
       lapsDone++;
       final t = raceTime - lapStart;
       lapStart = raceTime;

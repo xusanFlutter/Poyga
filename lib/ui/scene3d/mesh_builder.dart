@@ -13,7 +13,10 @@ enum Finish {
   grass(4.5),
   rock(11),
   water(16),
-  foliage(2.4);
+  foliage(2.4),
+
+  /// Yo'l bo'yidagi o't tutamlari: teksturasiz va soya tashlamaydi.
+  tuft(4);
 
   const Finish(this.tile);
 
@@ -85,6 +88,54 @@ class MeshBuilder {
       for (var k = 0; k < 3; k++) {
         out[i * 4 + k] = math.min(
             1, out[i * 4 + k] * (sun[k] * direct + sky[k] * ambient));
+      }
+    }
+    return out;
+  }
+
+  /// Har uchini [f] bilan siljitib, ranglab chiqqan nusxa. Siljigan joyda
+  /// normallar qayta hisoblanadi, qolganlari o'zgarmaydi.
+  MeshBuilder reshape(
+      (Vector3, (double, double, double)) Function(
+              Vector3 p, (double, double, double) color)
+          f) {
+    final out = MeshBuilder()..finish = finish;
+    out._indices.addAll(_indices);
+    out._finishes.addAll(_finishes);
+    final n = vertexCount, moved = List.filled(vertexCount, false);
+    for (var i = 0; i < n; i++) {
+      final a = i * 3, c = i * 4;
+      final p = v3(_positions[a], _positions[a + 1], _positions[a + 2]);
+      final (q, (r, g, b)) =
+          f(p, (_colors[c], _colors[c + 1], _colors[c + 2]));
+      moved[i] = q.distanceToSquared(p) > 1e-7;
+      out._positions.addAll([q.x, q.y, q.z]);
+      out._colors.addAll([
+        r.clamp(0.0, 1.0),
+        g.clamp(0.0, 1.0),
+        b.clamp(0.0, 1.0),
+        _colors[c + 3],
+      ]);
+    }
+    final sums = List<Vector3?>.filled(n, null);
+    for (var t = 0; t < _indices.length; t += 3) {
+      final ids = [_indices[t], _indices[t + 1], _indices[t + 2]];
+      if (!ids.any((i) => moved[i])) continue;
+      Vector3 at(int i) => v3(out._positions[i * 3], out._positions[i * 3 + 1],
+          out._positions[i * 3 + 2]);
+      final o = at(ids[0]);
+      final face = (at(ids[1]) - o).cross(at(ids[2]) - o);
+      for (final i in ids) {
+        (sums[i] ??= Vector3.zero()).add(face);
+      }
+    }
+    for (var i = 0; i < n; i++) {
+      final s = sums[i];
+      if (moved[i] && s != null && s.length2 > 1e-18) {
+        s.normalize();
+        out._normals.addAll([s.x, s.y, s.z]);
+      } else {
+        out._normals.addAll(_normals.getRange(i * 3, i * 3 + 3));
       }
     }
     return out;

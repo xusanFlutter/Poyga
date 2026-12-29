@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter_scene/scene.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -29,13 +30,34 @@ enum GfxQuality {
   bool operator >=(GfxQuality o) => index >= o.index;
 }
 
+/// Aqlli kattalashtirish: sahna kamroq pikselda chiziladi, keyin
+/// `shaders/tiniq.frag` qirralarni tekislab, detalni tiniqlashtiradi.
+enum Upscale {
+  ochiq("O'chiq", 1, 0),
+  sifat('Sifat', 0.85, 0.5),
+  tezlik('Tezlik', 0.67, 0.8);
+
+  const Upscale(this.title, this.scale, this.sharpness);
+  final String title;
+  final double scale, sharpness;
+}
+
 /// Lakli kuzov: alohida shader, shuning uchun bir marta e'lon qilinadi.
 final _carPaint = FmatMaterial.define(PhysicallyBasedMaterial.source,
     features: const {PhysicallyBasedFeature.clearcoat});
 
+/// Sahnalar ishlatadigan yorug'lik turlari. Build shunga qarab ortiqcha hisobni
+/// shaderlardan olib tashlaydi: tasvir o'zgarmaydi, kadr tezlashadi. Yangi tur
+/// (masalan, chiroq soyasi) qo'shilsa, shu ro'yxatga ham yozilishi kerak.
+final _lighting = SceneFeatures.define(const {
+  SceneFeature.shadows,
+  SceneFeature.ambientOcclusion,
+  SceneFeature.punctualLights,
+});
+
 /// Grafika sozlamasi va u bilan bog'liq umumiy resurslar.
 abstract final class Gfx {
-  static const _key = 'grafika';
+  static const _key = 'grafika', _upscaleKey = 'kattalashtirish';
 
   static GfxQuality get _default =>
       Platform.isMacOS || Platform.isWindows || Platform.isLinux
@@ -43,6 +65,8 @@ abstract final class Gfx {
           : (Platform.isIOS ? GfxQuality.yuqori : GfxQuality.orta);
 
   static GfxQuality quality = _default;
+  static Upscale upscale = Upscale.sifat;
+  static ui.FragmentProgram? _sharpen;
 
   static void load(SharedPreferences prefs) {
     final saved = prefs.getString(_key);
@@ -50,6 +74,26 @@ abstract final class Gfx {
             .where((q) => q.name == saved)
             .firstOrNull ??
         _default;
+    final up = prefs.getString(_upscaleKey);
+    upscale = Upscale.values.where((u) => u.name == up).firstOrNull ??
+        Upscale.sifat;
+  }
+
+  static Future<void> saveUpscale(Upscale u) async {
+    upscale = u;
+    (await SharedPreferences.getInstance()).setString(_upscaleKey, u.name);
+  }
+
+  /// Kattalashtirilgan tasvirni tiklovchi filtr; [step] — chizilgan bitta
+  /// piksel ekranda necha pikselni egallashi. Kerak bo'lmasa `null`.
+  static ui.ImageFilter? sharpenFilter(double step) {
+    final program = _sharpen;
+    if (program == null || upscale.sharpness == 0) return null;
+    // 0 va 1-qiymatlar (o'lcham) ni dvigatel o'zi to'ldiradi.
+    final shader = program.fragmentShader()
+      ..setFloat(2, step)
+      ..setFloat(3, upscale.sharpness);
+    return ui.ImageFilter.shader(shader);
   }
 
   static Future<void> save(GfxQuality q) async {
@@ -69,6 +113,13 @@ abstract final class Gfx {
 
   /// Teksturalarni tayyorlaydi; sahna qurishdan oldin chaqiriladi.
   static Future<void> prepare() async {
+    if (_sharpen == null && ui.ImageFilter.isShaderFilterSupported) {
+      try {
+        _sharpen = await ui.FragmentProgram.fromAsset('shaders/tiniq.frag');
+      } catch (_) {
+        // Shadersiz ham ishlaydi: tasvir oddiy cho'ziladi.
+      }
+    }
     final size = quality.textureSize;
     if (size == 0) return;
     _data = await (_textures[size] ??=
@@ -78,7 +129,7 @@ abstract final class Gfx {
   static Material surface(Finish f) => _materials[(quality, f)] ??= () {
         if (quality.baked) return UnlitMaterial();
         final (rough, metal, bump) = switch (f) {
-          Finish.plain => (0.75, 0.0, 0.0),
+          Finish.plain || Finish.tuft => (0.75, 0.0, 0.0),
           Finish.asphalt => (1.0, 1.0, 0.8),
           Finish.grass => (1.0, 0.0, 0.9),
           Finish.rock => (0.95, 0.0, 0.6),
@@ -165,6 +216,7 @@ abstract final class Gfx {
     }
     final golden = theme == TrackTheme.steppe;
     scene
+      ..features = _lighting
       ..toneMapping = ToneMappingMode.aces
       ..exposure = night ? 1.25 : 0.92
       ..directionalLight = DirectionalLight(
@@ -259,13 +311,6 @@ abstract final class Gfx {
       ..intensity = 0.9
       ..maxDistance = 60
       ..resolutionScale = 0.5;
-    scene.godRays
-      ..enabled = q >= GfxQuality.maksimal && !night
-      ..intensity = 0.16
-      ..density = 0.02
-      ..maxDistance = 140
-      ..stepCount = 16
-      ..color = golden ? vm.Vector3(1, 0.78, 0.5) : vm.Vector3(1, 0.94, 0.82);
     // Qurilma ulgurmasa, dvigatel piksel va effektlarni o'zi kamaytiradi.
     scene.renderQuality
       ..adaptive = true

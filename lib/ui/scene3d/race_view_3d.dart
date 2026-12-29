@@ -13,6 +13,7 @@ import '../../core/track.dart';
 import '../../net/race_session.dart';
 import '../theme.dart';
 import 'car_mesh.dart';
+import 'dents.dart';
 import 'gfx.dart';
 import 'mesh_builder.dart';
 import 'power_mesh.dart';
@@ -21,7 +22,7 @@ import 'world_mesh.dart';
 /// Bitta mashinaning 3D tugunlari.
 class _CarNode {
   _CarNode(this.root, this.body, this.flame, this.shadow, this.shield,
-      this.wind, this.wheels);
+      this.wind, this.wheels, this.source, this.parts);
   final Node root, body, flame;
   final Node? shadow;
   final Node shield, wind;
@@ -29,6 +30,30 @@ class _CarNode {
   /// G'ildiraklar: tuguni, joyi, radiusga bo'lingan kattaligi, oldingimi.
   final List<(Node, vm.Vector3, double, bool)> wheels;
   double travel = 0, steer = 0;
+
+  /// Asl model va shikastlanganda almashadigan qismlari.
+  final CarModel source;
+  final List<(Node, MeshBuilder, Material, bool)> parts;
+  final dents = DentMap();
+  int _shown = 0;
+  double _wait = 0;
+
+  /// Ishdan chiqqandan beri o'tgan vaqt.
+  double outFor = 0;
+
+  /// Shikast o'zgargan bo'lsa, kuzovni qayta quradi. Qirilish uzluksiz
+  /// bo'lgani uchun sekundiga bir necha martadan oshmaydi.
+  void refresh(bool night, double dt) {
+    _wait -= dt;
+    if (_shown == dents.stamp || _wait > 0) return;
+    _shown = dents.stamp;
+    _wait = 0.22;
+    for (final (node, mesh, material, paint) in parts) {
+      node.mesh = Mesh(
+          RaceView3D._litGeometry(dents.apply(mesh, paint: paint), night),
+          material);
+    }
+  }
 
   /// Zarbadan keyingi aylanish, radian.
   double spin = 0;
@@ -181,12 +206,14 @@ class RaceView3D {
   double _camZ = 0, _camSlope = 0;
   double _yaw = 0, _fov = 0.95, _skidIn = 0;
   int _frames = 0;
+  int? _watching;
+  int _puffTurn = 0;
   int _skidStamp = -1;
 
   bool get _night => session.track.theme == TrackTheme.night;
 
   static MeshGeometry _geometry(MeshBuilder m) {
-    final textured = !_light && m.finish != Finish.plain;
+    final textured = !_light && m.finish != Finish.plain && m.finish != Finish.tuft;
     final (uv, tangents) = textured ? m.uvAndTangents : (null, null);
     return MeshGeometry.fromArrays(
       positions: m.positions,
@@ -213,6 +240,9 @@ class RaceView3D {
                   vm.Vector3(0.42, 0.45, 0.50)),
           indices: m.indices,
         );
+
+  /// Soya xaritasiga chizilmaydi: porlovchi, shaffof yoki juda mayda narsalar.
+  static Node _noShadow(Node n) => n..shadowCastingMode = ShadowCastingMode.off;
 
   static MeshGeometry _part(String name, MeshBuilder Function() build) =>
       _parts[name] ??= _geometry(build());
@@ -365,11 +395,18 @@ class RaceView3D {
       );
     }();
     for (final (finish, g) in lit) {
-      _scene.add(Node(mesh: Mesh(g, Gfx.surface(finish)))..shadowStatic = true);
+      final n = Node(mesh: Mesh(g, Gfx.surface(finish)))..shadowStatic = true;
+      // Yo'l va suv yassi, o'tlar mayda: ularning soyasi baribir ko'rinmaydi.
+      if (finish == Finish.asphalt ||
+          finish == Finish.water ||
+          finish == Finish.tuft) {
+        _noShadow(n);
+      }
+      _scene.add(n);
     }
     final neon = Gfx.glow(strength: night ? 3 : 2);
     for (final g in glow) {
-      _scene.addMesh(Mesh(g, neon));
+      _scene.add(_noShadow(Node(mesh: Mesh(g, neon))));
     }
 
     if (Gfx.quality >= GfxQuality.yuqori) {
@@ -388,13 +425,14 @@ class RaceView3D {
     // Kunduzi osmonni dvigatel hisoblaydi, bizdan faqat uzoqdagi tog'lar.
     final sky = _skies[track.theme] ??= _geometry(
         buildSky(track.theme, mountainsOnly: !_light && !night));
-    _sky = Node(mesh: Mesh(sky, Gfx.glow()))..frustumCulled = false;
+    _sky = _noShadow(Node(mesh: Mesh(sky, Gfx.glow())))
+      ..frustumCulled = false;
     _scene.add(_sky);
     if (!_light && !night) {
-      _sky.add(Node(
+      _sky.add(_noShadow(Node(
           mesh: Mesh(
               _part('bulut${track.theme.name}', () => buildClouds(track.theme)),
-              Gfx.glow(blend: true)))
+              Gfx.glow(blend: true))))
         ..frustumCulled = false);
     }
 
@@ -412,14 +450,16 @@ class RaceView3D {
       ],
       storage: GeometryStorage.updatable,
     );
-    _scene.add(Node(mesh: Mesh(_skidGeometry, Gfx.glow(blend: true)))
-      ..frustumCulled = false);
+    _scene.add(
+        _noShadow(Node(mesh: Mesh(_skidGeometry, Gfx.glow(blend: true))))
+          ..frustumCulled = false);
 
     Gfx.light(_scene, track.theme);
-    if (!_light) _buildPuffs();
+    _buildPuffs();
   }
 
-  late final _smoke = WorldPuffs(), _dirt = WorldPuffs(), _sparks = WorldPuffs();
+  late final _smoke = WorldPuffs(), _dirt = WorldPuffs();
+  late final _sparks = WorldPuffs(), _soot = WorldPuffs(), _fire = WorldPuffs();
   final _puffs = <(WorldPuffs, Spawner, double)>[];
   double _lastShake = 0, _sparkFor = 0;
 
@@ -461,6 +501,21 @@ class RaceView3D {
     }
 
     final k = _night ? 0.28 : 0.85;
+    // Shikastlangan mashina tutuni va olovi hamma darajada ko'rinadi: bu
+    // bezak emas, o'yin ma'lumoti.
+    emitter(_soot, 26, vm.Vector4(0.05, 0.05, 0.055, 0.62),
+        vm.Vector4(0.10, 0.10, 0.11, 0),
+        life: const UniformFloat(0.9, 1.7),
+        size: const UniformFloat(0.45, 0.8),
+        grow: 4.2,
+        max: 420);
+    emitter(_fire, 60, vm.Vector4(4.5, 1.9, 0.35, 0.9),
+        vm.Vector4(1.6, 0.25, 0.03, 0),
+        life: const UniformFloat(0.25, 0.6),
+        size: const UniformFloat(0.35, 0.75),
+        grow: 0.5,
+        glowing: true);
+    if (_light) return;
     emitter(_smoke, 110, vm.Vector4(k, k, k, 0.26), vm.Vector4(k, k, k, 0),
         life: const UniformFloat(0.6, 1.3),
         size: const UniformFloat(0.7, 1.2),
@@ -487,6 +542,13 @@ class RaceView3D {
     for (final (shape, _, _) in _puffs) {
       shape.clear();
     }
+    _burning(_me, car.x, car.y, car.z, car.angle, car.vx, car.vy,
+        session.health, session.me.kind);
+    for (final r in session.remotes.values) {
+      _burning(_cars[r.info.id]!, r.x, r.y, r.z, r.angle, r.vx, r.vy, r.health,
+          r.info.kind);
+    }
+    if (_light) return _setRates();
     void wheels(double x, double y, double z, double angle, double vx,
         double vy, bool sliding, double speed, double progress) {
       if (speed < 120) return;
@@ -525,8 +587,67 @@ class RaceView3D {
       _sparks.add(toWorld(car.x, car.y, car.z * worldScale + 0.5),
           v + v3(0, 2.5, 0), 8);
     }
+    _setRates();
+  }
+
+  void _setRates() {
     for (final (shape, spawner, rate) in _puffs) {
-      spawner.rate = shape.waiting == 0 ? 0 : rate;
+      final many = shape == _soot || shape == _fire;
+      spawner.rate = shape.waiting == 0
+          ? 0
+          : rate * (many ? math.min(shape.waiting, 12) : 1);
+    }
+  }
+
+  /// Joni yarmidan kam mashina tutaydi; chorakdan kam qolsa olov ham chiqadi.
+  void _burning(_CarNode n, double x, double y, double z, double angle,
+      double vx, double vy, double health, CarKind kind) {
+    if (!n.root.visible || (health >= 50 && n.outFor == 0)) return;
+    // Motor joyi: Lochinda orqada, qolganlarida kapot ostida.
+    final at = kind == CarKind.lochin ? -13.0 : 17.0;
+    final p = toWorld(x + math.cos(angle) * at, y + math.sin(angle) * at,
+        z * worldScale + (kind == CarKind.arxar ? 1.2 : 0.95));
+    final v = v3(vx, 0, vy) * worldScale * 0.25 + v3(0, 1.7, 0);
+    // O'z tutunim yo'lni to'smasin: siyrakroq va tezroq yuqoriga ketadi.
+    final mine = n == _me && n.outFor == 0;
+    if (mine) {
+      v.y = 4.2;
+      if (++_puffTurn % 3 != 0) return;
+    }
+    final many = n.outFor > 0 ? 5 : health < 25 && !mine ? 3 : 1;
+    for (var i = 0; i < many; i++) {
+      _soot.add(p, v, 0.7);
+    }
+    if (n.outFor > 0 || health < 25) _fire.add(p, v * 1.1, 0.8);
+    if (n.outFor > 0 && n.outFor < 0.5) {
+      for (var i = 0; i < 6; i++) {
+        _fire.add(p, v3(0, 3, 0), 7);
+        if (!_light) _sparks.add(p, v3(0, 4, 0), 13);
+      }
+    }
+  }
+
+  /// Zarbalarni kuzovga tushiradi, ishdan chiqqanini esa yo'ldan oladi.
+  void _updateDamage(double dt) {
+    for (final (id, damage, angle) in session.dents) {
+      final n = id == session.me.id ? _me : _cars[id];
+      if (n == null) continue;
+      if (damage == null) {
+        n.dents.repair();
+      } else if (damage >= 60) {
+        n.dents.wreck(angle);
+      } else {
+        n.dents.hit(damage, angle);
+      }
+    }
+    session.dents.clear();
+    for (final (n, out) in [
+      (_me, session.out),
+      for (final r in session.remotes.values) (_cars[r.info.id]!, r.out),
+    ]) {
+      n.refresh(_night, dt);
+      if (out) n.outFor += dt;
+      if (n.outFor > 4) n.root.visible = false;
     }
   }
 
@@ -539,19 +660,25 @@ class RaceView3D {
   static _CarNode _buildCar(Color color, CarKind kind, bool night) {
     final model = _models[(color, night, kind)] ??=
         _CarMeshes(buildCarModel(color, kind), night);
-    final body = Node(mesh: Mesh(model.paint, Gfx.paint()))
-      ..add(Node(mesh: Mesh(model.trim, Gfx.matte(0.62))))
-      ..add(Node(mesh: Mesh(model.metal, Gfx.matte(0.22, 0.95))))
-      ..add(Node(
-          mesh: Mesh(model.lights, Gfx.glow(strength: night ? 3 : 2.2))));
-    final glass = Node(mesh: Mesh(model.glass, Gfx.glass()));
-    if (!_light) glass.shadowCastingMode = ShadowCastingMode.off;
+    final paint = Gfx.paint(), plastic = Gfx.matte(0.62);
+    final steel = Gfx.matte(0.22, 0.95), window = Gfx.glass();
+    final body = Node(mesh: Mesh(model.paint, paint));
+    final trim = Node(mesh: Mesh(model.trim, plastic));
+    // Mayda metall qismlar soyasi kuzov soyasi ichida qoladi.
+    final metal = _noShadow(Node(mesh: Mesh(model.metal, steel)));
+    body
+      ..add(trim)
+      ..add(metal)
+      ..add(_noShadow(Node(
+          mesh: Mesh(model.lights, Gfx.glow(strength: night ? 3 : 2.2)))));
+    final glass = Node(mesh: Mesh(model.glass, window));
+    _noShadow(glass);
     body.add(glass);
     final flame = Node(
         mesh: Mesh(_part('flame', buildFlame),
             Gfx.glow(blend: true, strength: 3)))
       ..visible = false;
-    body.add(flame);
+    body.add(_noShadow(flame));
     final root = Node()..add(body);
     final tire = Gfx.matte(0.88), rim = Gfx.matte(0.28, 0.85);
     final m = model.source;
@@ -560,7 +687,7 @@ class RaceView3D {
       final radius = front ? m.frontR : m.rearR;
       for (final side in const [-1.0, 1.0]) {
         final node = Node(mesh: Mesh(model.tire, tire))
-          ..add(Node(mesh: Mesh(model.rim, rim)));
+          ..add(_noShadow(Node(mesh: Mesh(model.rim, rim))));
         final at = v3(front ? m.frontX : m.rearX, radius, side * m.wheelZ);
         root.add(node);
         wheels.add((node, at, radius / m.rearR, front));
@@ -598,9 +725,15 @@ class RaceView3D {
         Node(mesh: Mesh(_part('shamol', buildWind), Gfx.glow(blend: true)))
           ..visible = false;
     root
-      ..add(shield)
-      ..add(wind);
-    return _CarNode(root, body, flame, shadow, shield, wind, wheels);
+      ..add(_noShadow(shield))
+      ..add(_noShadow(wind));
+    final src = model.source;
+    return _CarNode(root, body, flame, shadow, shield, wind, wheels, src, [
+      (body, src.paint, paint, true),
+      (trim, src.trim, plastic, false),
+      (metal, src.metal, steel, false),
+      (glass, src.glass, window, false),
+    ]);
   }
 
   void _poseCar(_CarNode n, double x, double y, double z, double angle,
@@ -686,8 +819,9 @@ class RaceView3D {
     }
 
     _updatePowers();
+    _updateDamage(dt);
+    _updatePuffs(dt);
     if (!_light) {
-      _updatePuffs(dt);
       Gfx.tick(session.raceTime);
       // Nitro va shamolda chetlar biroz bo'linib, tezlik hissi kuchayadi.
       _scene.postProcess.chromaticAberration
@@ -695,30 +829,46 @@ class RaceView3D {
         ..intensity = car.nitroOn || car.wind > 0 ? 0.10 : 0;
     }
 
+    // Mashinasi ishdan chiqqan o'yinchi peshqadamni kuzatadi.
+    final seen = session.watched;
+    if (seen?.info.id != _watching) {
+      _watching = seen?.info.id;
+      if (seen != null) {
+        _yaw = seen.angle;
+        _camZ = seen.z;
+      }
+    }
+    final (fx, fy, fz, angle, slope, fvx, fvy) = seen == null
+        ? (car.x, car.y, car.z, car.angle, car.slope, car.vx, car.vy)
+        : (seen.x, seen.y, seen.z, seen.angle, seen.slope, seen.vx, seen.vy);
+    final speed = math.sqrt(fvx * fvx + fvy * fvy);
+    final airborne = seen?.airborne ?? car.airborne;
+    final fallen = seen?.fallen ?? car.fallen;
+
     // Driftda kamera biroz harakat yo'nalishiga qaraydi — burilish ko'rinadi.
-    var want = car.angle;
-    if (car.speed > 60) {
-      final slip = wrapAngle(math.atan2(car.vy, car.vx) - car.angle);
+    var want = angle;
+    if (speed > 60) {
+      final slip = wrapAngle(math.atan2(fvy, fvx) - angle);
       if (slip.abs() < 1.6) want += slip * 0.4;
     }
     _yaw = wrapAngle(_yaw + wrapAngle(want - _yaw) * (1 - math.exp(-7 * dt)));
-    final boost = car.speed / Car.maxSpeed;
-    final fov = 0.92 + 0.16 * boost + (car.nitroOn ? 0.12 : 0);
+    final boost = speed / Car.maxSpeed;
+    final fov = 0.92 + 0.16 * boost + ((seen?.nitroOn ?? car.nitroOn) ? 0.12 : 0);
     _fov += (fov - _fov) * (1 - math.exp(-4 * dt));
 
     // Jarga tushganda kamera tepada qolib, mashina ortidan qaraydi.
-    final jumped = (car.z - _camZ).abs() > 60 && !car.fallen && !car.airborne;
+    final jumped = (fz - _camZ).abs() > 60 && !fallen && !airborne;
     if (jumped) {
-      _camZ = car.z;
-      _yaw = car.angle;
-    } else if (!car.fallen) {
-      _camZ += (car.z - _camZ) * (1 - math.exp(-16 * dt));
+      _camZ = fz;
+      _yaw = angle;
+    } else if (!fallen) {
+      _camZ += (fz - _camZ) * (1 - math.exp(-16 * dt));
     }
-    final lean = car.airborne || car.fallen ? 0.0 : car.slope;
+    final lean = airborne || fallen ? 0.0 : slope;
     _camSlope += (lean - _camSlope) * (1 - math.exp(-5 * dt));
 
-    final at = toWorld(car.x, car.y, _camZ * worldScale);
-    final look = car.fallen ? (car.z - _camZ) * worldScale * 0.5 : 0.0;
+    final at = toWorld(fx, fy, _camZ * worldScale);
+    final look = fallen ? (fz - _camZ) * worldScale * 0.5 : 0.0;
     final dir = v3(math.cos(_yaw), 0, math.sin(_yaw));
     final w = session.shake * 0.35, t = session.raceTime;
     final jolt = v3(math.sin(t * 71) * w, math.cos(t * 83) * w * 0.6, 0);
@@ -740,9 +890,16 @@ class RaceView3D {
   }
 
   void render(Canvas canvas, Size size, double devicePixelRatio) {
+    final ratio = math.min(devicePixelRatio, Gfx.quality.pixelRatio);
+    final scale = Gfx.upscale.scale;
+    _scene.renderScale = scale;
+    final filter = Gfx.sharpenFilter(devicePixelRatio / (ratio * scale));
+    if (filter != null) {
+      canvas.saveLayer(Offset.zero & size, Paint()..imageFilter = filter);
+    }
     _scene.render(_camera, canvas,
-        viewport: Offset.zero & size,
-        pixelRatio: math.min(devicePixelRatio, Gfx.quality.pixelRatio));
+        viewport: Offset.zero & size, pixelRatio: ratio);
+    if (filter != null) canvas.restore();
   }
 
   /// Dunyo nuqtasini ekranga proyeksiyalaydi; kamera orqasida bo'lsa `null`.
@@ -872,7 +1029,6 @@ class CarShowroom {
     );
     _scene.screenSpaceReflections.enabled = false;
     _scene.fog.enabled = false;
-    _scene.godRays.enabled = false;
     _scene.skybox = null;
     _scene.environmentIntensity = 0.95;
     _scene.exposure = 0.95;
